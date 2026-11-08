@@ -299,29 +299,46 @@ namespace e2sar
 
     void Reassembler::RecvThreadState::_processPacket(u_int8_t* recvBuffer, ssize_t nbytes, bool deallocFlag)
     {
-        // start a new event if offset 0 (check for event number collisions)
-        // or attach to existing event
-        REHdr *rehdr{nullptr};
-        // for testing we may leave LB header attached, so it needs to be
-        // subtracted
-        if (reas.withLBHeader)
-        {
-            rehdr = reinterpret_cast<REHdr*>(recvBuffer + sizeof(LBHdrU));
-            nbytes -= sizeof(LBHdrU) + sizeof(REHdr);
-        }
-        else
-        {
-            rehdr = reinterpret_cast<REHdr*>(recvBuffer);
-            nbytes -= sizeof(REHdr);
-        }
-
-        if (not rehdr->validate())
-        {
-            // discard invalid frames, increment counter
+        // count a malformed frame and release its receive buffer
+        auto discard = [&]() {
             reas.recvStats.badHeaderDiscards++;
             if (deallocFlag)
                 free(recvBuffer);
-            //continue;
+        };
+
+        // start a new event if offset 0 (check for event number collisions)
+        // or attach to existing event
+        REHdr *rehdr{nullptr};
+        const ssize_t hdrLen = static_cast<ssize_t>(reas.withLBHeader ?
+            sizeof(LBHdrU) + sizeof(REHdr) : sizeof(REHdr));
+        // a frame must carry the headers plus at least one payload byte,
+        // otherwise nbytes goes negative below and memcpy gets a huge length
+        if (nbytes <= hdrLen)
+        {
+            discard();
+            return;
+        }
+        // for testing we may leave LB header attached, so it needs to be
+        // subtracted
+        nbytes -= hdrLen; 
+        rehdr = (reas.withLBHeader ? 
+            reinterpret_cast<REHdr*>(recvBuffer + sizeof(LBHdrU)): reinterpret_cast<REHdr*>(recvBuffer));
+
+        if (not rehdr->validate())
+        {
+            discard();
+            return;
+        }
+
+        // the payload must fit inside the event the header describes.
+        // Checked before the map lookup so a bad frame can't allocate an
+        // event buffer or replace an in-progress event at offset 0.
+        // Both values fit in 32 bits, so the 64-bit sum can't wrap.
+        const size_t fragOffset = rehdr->get_bufferOffset();
+        const size_t eventLen = rehdr->get_bufferLength();
+        if (fragOffset + static_cast<size_t>(nbytes) > eventLen)
+        {
+            discard();
             return;
         }
 
@@ -354,9 +371,18 @@ namespace e2sar
             evtsInProgressMutex.unlock();
         }
 
-        // copy segment into event buffer into its proper place 
+        // the buffer was sized from the first fragment seen for this event;
+        // a fragment that disagrees on the length (corruption or an event
+        // number collision) was bounds-checked against the wrong size
+        if (item->bytes != eventLen)
+        {
+            discard();
+            return;
+        }
+
+        // copy segment into event buffer into its proper place
         // note that with or without LB header, our REhdr should be set now
-        memcpy(item->event + rehdr->get_bufferOffset(), 
+        memcpy(item->event + fragOffset,
             reinterpret_cast<u_int8_t*>(rehdr) + sizeof(REHdr), nbytes);
 
         // free the recv buffer

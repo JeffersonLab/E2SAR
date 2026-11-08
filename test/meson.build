@@ -70,6 +70,12 @@ e2sar_reas_test = executable('e2sar_reas_test', 'e2sar_reas_test.cpp',
 		            link_args: linker_flags,
                             dependencies: [boost_dep, thread_dep, grpc_dep, protobuf_dep, grpc_hdr_dep])
 
+e2sar_rcvbadhdr_test = executable('e2sar_rcvbadhdr_test', 'e2sar_rcvbadhdr_test.cpp',
+                            include_directories: inc,
+                            link_with: libe2sar,
+		            link_args: linker_flags,
+                            dependencies: [boost_dep, thread_dep, grpc_dep, protobuf_dep, grpc_hdr_dep])
+
 e2sar_opt_test =  executable('e2sar_opt_test', 'e2sar_opt_test.cpp',
                             include_directories: inc,
                             link_with: libe2sar,
@@ -89,6 +95,7 @@ test('LBCPTests', e2sar_lbcp_test, suite: 'unit')
 test('DPSyncTests', e2sar_sync_test, suite: 'unit')
 test('DPSegTests', e2sar_seg_test, suite: 'unit')
 test('DPReasTests', e2sar_reas_test, suite: 'unit')
+test('DPReasBadHdrTests', e2sar_rcvbadhdr_test, suite: 'unit')
 test('NetUtilTests', e2sar_netutil_test, suite: 'unit')
 test('OptTests', e2sar_opt_test, suite: 'unit')
 # these tests require a live instance of control plane
