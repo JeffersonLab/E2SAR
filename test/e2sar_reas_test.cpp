@@ -105,6 +105,7 @@ BOOST_AUTO_TEST_CASE(DPReasTest1)
         // send 5 event messages and no errors
         BOOST_CHECK(sendStats.msgCnt == 5);
         BOOST_CHECK(sendStats.errCnt == 0);
+        BOOST_CHECK(sendStats.unsentCnt == 0);
 
         u_int8_t *eventBuf{nullptr};
         size_t eventLen;
@@ -258,6 +259,7 @@ BOOST_AUTO_TEST_CASE(DPReasTest2)
         // send 5 event messages and no errors
         BOOST_CHECK(sendStats.msgCnt == 25);
         BOOST_CHECK(sendStats.errCnt == 0);
+        BOOST_CHECK(sendStats.unsentCnt == 0);
 
         u_int8_t *eventBuf{nullptr};
         size_t eventLen;
@@ -581,6 +583,7 @@ BOOST_AUTO_TEST_CASE(DPReasTest4)
         // send 5 event messages and no errors
         BOOST_CHECK(sendStats.msgCnt == 5);
         BOOST_CHECK(sendStats.errCnt == 0);
+        BOOST_CHECK(sendStats.unsentCnt == 0);
 
         // check the send stats
         sendStats = seg2.getSendStats();
@@ -589,6 +592,7 @@ BOOST_AUTO_TEST_CASE(DPReasTest4)
         // send 5 event messages and no errors
         BOOST_CHECK(sendStats.msgCnt == 5);
         BOOST_CHECK(sendStats.errCnt == 0);
+        BOOST_CHECK(sendStats.unsentCnt == 0);
 
         // check the send stats
         sendStats = seg3.getSendStats();
@@ -597,6 +601,7 @@ BOOST_AUTO_TEST_CASE(DPReasTest4)
         // send 5 event messages and no errors
         BOOST_CHECK(sendStats.msgCnt == 5);
         BOOST_CHECK(sendStats.errCnt == 0);
+        BOOST_CHECK(sendStats.unsentCnt == 0);
 
         // check the send stats
         sendStats = seg4.getSendStats();
@@ -605,6 +610,7 @@ BOOST_AUTO_TEST_CASE(DPReasTest4)
         // send 5 event messages and no errors
         BOOST_CHECK(sendStats.msgCnt == 5);
         BOOST_CHECK(sendStats.errCnt == 0);
+        BOOST_CHECK(sendStats.unsentCnt == 0);
 
         u_int8_t *eventBuf{nullptr};
         size_t eventLen;

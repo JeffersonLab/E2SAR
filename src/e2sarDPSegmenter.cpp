@@ -18,6 +18,26 @@
 
 namespace e2sar 
 {
+    /**
+     * Ask the kernel to report send errors on this UDP socket. Without IP_RECVERR, Linux
+     * hides ENOBUFS: when the device queue overflows, sendmsg() reports success and the
+     * datagram is dropped (#203). Linux only; a no-op elsewhere.
+     * @param fd - socket
+     * @param v6 - IPv6 socket
+     * @return 0 on success, -1 with errno set otherwise
+     */
+    static inline int setRecvErr(int fd, bool v6)
+    {
+#if defined(IP_RECVERR) && defined(IPV6_RECVERR)
+        int on{1};
+        if (v6)
+            return setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &on, sizeof(on));
+        return setsockopt(fd, IPPROTO_IP, IP_RECVERR, &on, sizeof(on));
+#else
+        return 0;
+#endif
+    }
+
     Segmenter::Segmenter(const EjfatURI &uri, u_int16_t did, u_int32_t esid, 
         const SegmenterFlags &sflags):
         Segmenter(uri, did, esid, std::vector<int>(), sflags)
@@ -215,7 +235,8 @@ namespace e2sar
                 if (cqes[idx]->res < 0)
                 {
                     seg.sendStats.errCnt++;
-                    seg.sendStats.lastErrno = cqes[idx]->res;
+                    // CQE res carries a negative errno
+                    seg.sendStats.lastErrno = -cqes[idx]->res;
                 }
                 auto sqeUserData = reinterpret_cast<SQEUserData*>(cqes[idx]->user_data);
                 auto callback = sqeUserData->callback;
@@ -295,6 +316,15 @@ namespace e2sar
                 return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(errno)};
             }
 
+            // report send errors rather than hiding them (#203)
+            if (setRecvErr(socketFd, true) < 0) {
+                int savedErrno = errno;
+                close(socketFd);
+                seg.syncStats.errCnt++;
+                seg.syncStats.lastErrno = savedErrno;
+                return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(savedErrno)};
+            }
+
             sockaddr_in6 syncAddrStruct6{};
             syncAddrStruct6.sin6_family = AF_INET6;
             syncAddrStruct6.sin6_port = htobe16(syncAddr.value().second);
@@ -317,6 +347,15 @@ namespace e2sar
                 seg.syncStats.errCnt++;
                 seg.syncStats.lastErrno = errno;
                 return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(errno)};
+            }
+
+            // report send errors rather than hiding them (#203)
+            if (setRecvErr(socketFd, false) < 0) {
+                int savedErrno = errno;
+                close(socketFd);
+                seg.syncStats.errCnt++;
+                seg.syncStats.lastErrno = savedErrno;
+                return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(savedErrno)};
             }
 
             sockaddr_in syncAddrStruct4{};
@@ -348,17 +387,14 @@ namespace e2sar
     {
         int err;
         if (connectSocket) {
-            seg.syncStats.msgCnt++;
             err = (int) send(socketFd, static_cast<void*>(hdr), sizeof(SyncHdr), 0);
         }
         else {
             if (isV6) {
-                seg.syncStats.msgCnt++;
                 err = (int) sendto(socketFd, static_cast<void*>(hdr), sizeof(SyncHdr), 0, 
                     (sockaddr * ) & GET_V6_SYNC_STRUCT(syncAddrStruct), sizeof(struct sockaddr_in6));
             }
             else {
-                seg.syncStats.msgCnt++;
                 err = (int) sendto(socketFd, static_cast<void*>(hdr), sizeof(SyncHdr), 0,  
                     (sockaddr * ) & GET_V4_SYNC_STRUCT(syncAddrStruct), sizeof(struct sockaddr_in));
             }
@@ -366,11 +402,16 @@ namespace e2sar
 
         if (err == -1)
         {
+            // sync messages are not retried: this one is dropped and the
+            // next one goes out one period later
             seg.syncStats.errCnt++;
+            seg.syncStats.unsentCnt++;
             seg.syncStats.lastErrno = errno;
             return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(errno)};
         }
 
+        // count only what the kernel accepted
+        seg.syncStats.msgCnt++;
         return 0;
     }
 
@@ -558,6 +599,15 @@ namespace e2sar
                     return E2SARErrorInfo{E2SARErrorc::MemoryError, "System socket buffer set too low for this send socket buffer size"};
                 }
 
+                // report send errors such as ENOBUFS rather than dropping datagrams silently (#203)
+                if (setRecvErr(fd, true) < 0) {
+                    int savedErrno = errno;
+                    close(fd);
+                    seg.sendStats.errCnt++;
+                    seg.sendStats.lastErrno = savedErrno;
+                    return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(savedErrno)};
+                }
+
                 sockaddr_in6 dataAddrStruct6{};
                 dataAddrStruct6.sin6_family = AF_INET6;
                 dataAddrStruct6.sin6_port = htobe16(minP + (u_int16_t)((fdCount * stride) % rangeSize));
@@ -646,6 +696,15 @@ namespace e2sar
                     return E2SARErrorInfo{E2SARErrorc::MemoryError, "System socket buffer set too low for this send socket buffer size"};
                 }
 
+                // report send errors such as ENOBUFS rather than dropping datagrams silently (#203)
+                if (setRecvErr(fd, false) < 0) {
+                    int savedErrno = errno;
+                    close(fd);
+                    seg.sendStats.errCnt++;
+                    seg.sendStats.lastErrno = savedErrno;
+                    return E2SARErrorInfo{E2SARErrorc::SocketError, "Unable to set IP_RECVERR: "s + strerror(savedErrno)};
+                }
+
                 sockaddr_in dataAddrStruct4{};
                 dataAddrStruct4.sin_family = AF_INET;
                 dataAddrStruct4.sin_port = htobe16(minP + (u_int16_t)((fdCount * stride) % rangeSize));
@@ -680,7 +739,8 @@ namespace e2sar
                 if (ret < 0)
                 {
                     seg.sendStats.errCnt++;
-                    seg.sendStats.lastErrno = ret;
+                    // liburing returns a negative errno
+                    seg.sendStats.lastErrno = -ret;
                 }
             }
         }
@@ -694,13 +754,15 @@ namespace e2sar
         EventNum_t eventNum, u_int16_t dataId, u_int16_t entropy, size_t roundRobinIndex,
         int64_t interFrameSleepUsec, void (*callback)(boost::any), boost::any cbArg)
     {
-        int err;
+        int err{0};
         int sendSocket{0};
         // having our own copy on the stack means we can call _send off-thread
         struct msghdr sendhdr{};
         int flags{0};
         // number of buffers we will send
         size_t numBuffers{(bytes + maxPldLen - 1)/ maxPldLen}; // round up
+        // datagrams of this event accepted so far by the kernel (plain sendmsg path)
+        size_t sentSoFar{0};
         // if needed for interframe wait
         boost::chrono::high_resolution_clock::time_point nowTF;
 
@@ -842,23 +904,36 @@ namespace e2sar
                 // index to previously registered fds, not fds themselves
                 io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE);
                 // submit for processing
-                io_uring_submit(&seg.rings[roundRobinIndex]);
+                int ret = io_uring_submit(&seg.rings[roundRobinIndex]);
+                if (ret < 0)
+                {
+                    // with SQPOLL the SQE is already in the ring, so nothing is dropped:
+                    // the kernel polling thread could not be woken up and the SQE goes out
+                    // on a later submit. Count it so the failure is visible.
+                    seg.sendStats.errCnt++;
+                    seg.sendStats.lastErrno = -ret;
+                }
             }
             else
 #endif
             {
                 // just regular sendmsg
-                seg.sendStats.msgCnt++;
                 err = (int) sendmsg(sendSocket, &sendhdr, flags);
+                int sendErrno = errno;
                 // free the header here for this situation
                 free(hdr);
                 free(iov);
                 if (err == -1)
                 {
                     seg.sendStats.errCnt++;
-                    seg.sendStats.lastErrno = errno;
-                    return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(errno)};
+                    seg.sendStats.lastErrno = sendErrno;
+                    // the rejected datagram and the rest of this event are never sent
+                    seg.sendStats.unsentCnt += numBuffers - sentSoFar;
+                    return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(sendErrno)};
                 }
+                // count only what the kernel accepted
+                seg.sendStats.msgCnt++;
+                sentSoFar++;
                 // this is only set if smoothing is on. only works at low rates with reasonable MTUs
                 if (interFrameSleepUsec > 0)
                     busyWaitUsecs(nowTF, interFrameSleepUsec);
@@ -872,14 +947,19 @@ namespace e2sar
             // so we may need several calls to sendmmsg to send everything out.
             size_t sentOut{0};
             size_t numBuffersThisBatch{0};
+            int sendErrno{0};
             while(sentOut < numBuffers)
             {
                 numBuffersThisBatch = (numBuffers - sentOut > IOV_MAX ? IOV_MAX : numBuffers - sentOut);
                 // this is a blocking version so send everything or error out
                 err = (int) sendmmsg(sendSocket, &mmsgvec[sentOut], numBuffersThisBatch, 0);
                 if (err < 0)
+                {
+                    sendErrno = errno;
                     break;
+                }
                 sentOut += err;
+                // a short count means message sentOut was rejected; the kernel drops that error
                 if (err != (int)numBuffersThisBatch)
                     break;
             }
@@ -894,10 +974,18 @@ namespace e2sar
             free(mmsgvec);
             if (sentOut != numBuffers)
             {
-                seg.sendStats.errCnt += numBuffers - sentOut;
-                if (errno != 0)
-                    seg.sendStats.lastErrno = errno;
-                return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(errno)};
+                // one failure; the rejected datagram and the rest of this event are never sent
+                seg.sendStats.errCnt++;
+                seg.sendStats.unsentCnt += numBuffers - sentOut;
+                if (err < 0)
+                {
+                    seg.sendStats.lastErrno = sendErrno;
+                    return E2SARErrorInfo{E2SARErrorc::SocketError, strerror(sendErrno)};
+                }
+                // short count: errno is stale because the kernel drops the error
+                seg.sendStats.lastE2SARError = E2SARErrorc::SocketError;
+                return E2SARErrorInfo{E2SARErrorc::SocketError, "sendmmsg sent "s +
+                    std::to_string(sentOut) + " of "s + std::to_string(numBuffers) + " datagrams"s};
             }
         }
         else

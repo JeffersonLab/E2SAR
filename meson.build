@@ -19,7 +19,8 @@ endif
 
 # check for both kernel capability and liburing-dev presence
 linker_flags = []
-if compiler.has_header('liburing.h') and compiler.has_header('linux/io_uring.h')
+liburing_available = compiler.has_header('liburing.h') and compiler.has_header('linux/io_uring.h')
+if liburing_available
         add_project_arguments('-DLIBURING_AVAILABLE', language: ['cpp'])
 	linker_flags += ['-luring']
 endif
@@ -72,7 +73,8 @@ void f() {
 }
 '''
 
-if compiler.compiles(mmsgcode, name: 'sendmmsg check')
+sendmmsg_available = compiler.compiles(mmsgcode, name: 'sendmmsg check')
+if sendmmsg_available
         add_project_arguments('-DSENDMMSG_AVAILABLE', language: ['cpp'])
 endif
 

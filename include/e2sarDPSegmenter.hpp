@@ -144,10 +144,15 @@ namespace e2sar
              * and sync messages
              */
             struct AtomicStats {
-                // sync messages sent
+                // datagrams accepted by the kernel
                 std::atomic<u_int64_t> msgCnt{0}; 
-                // sync errors seen on send
+                // final send failures (a retried attempt is not counted here) and socket setup errors
                 std::atomic<u_int64_t> errCnt{0};
+                // datagrams never accepted by the kernel: the failing one and the rest
+                // of the event abandoned after it
+                std::atomic<u_int64_t> unsentCnt{0};
+                // retransmission attempts (stays 0 unless built with -Dretransmit=true)
+                std::atomic<u_int64_t> retryCnt{0};
                 // last error code
                 std::atomic<int> lastErrno{0};
                 // last e2sar error
@@ -322,19 +327,30 @@ namespace e2sar
             /**
              * Structure in which statistics are reported back to user, sync
              * and send stats are identical so same structure is used.
-             *  - u_int64_t msgCnt; // fragments sent
-             *  - u_int64_t errCnt; // errors encountered on send
+             *  - u_int64_t msgCnt; // datagrams accepted by the kernel (with the liburing_send
+             *    optimization: datagrams submitted to the ring)
+             *  - u_int64_t errCnt; // final send failures, i.e. failures after which the Segmenter
+             *    gave up on a datagram (a retried attempt is counted in retryCnt instead), plus
+             *    socket setup errors
+             *  - u_int64_t unsentCnt; // datagrams never accepted by the kernel: the failing one plus
+             *    the rest of its event, which is abandoned after a final failure. Once events have left
+             *    the Segmenter, msgCnt + unsentCnt equals the number of datagrams in those events.
+             *  - u_int64_t retryCnt; // retransmission attempts of datagrams the kernel rejected
+             *    (e.g. with ENOBUFS). Always 0 unless built with -Dretransmit=true.
              *  - int lastErrno; // last errno recorded, use strerror() to get error message
              *  - E2SARErrorc lastE2SARError; // last recorded E2SAR error (use make_error_code(stats.lastE2SARError).message())
              */
             struct ReportedStats {
                 u_int64_t msgCnt;
                 u_int64_t errCnt;
+                u_int64_t unsentCnt;
+                u_int64_t retryCnt;
                 int lastErrno;
                 E2SARErrorc lastE2SARError;
 
                 ReportedStats() = delete;
                 ReportedStats(const AtomicStats &as): msgCnt{as.msgCnt}, errCnt{as.errCnt},
+                    unsentCnt{as.unsentCnt}, retryCnt{as.retryCnt},
                     lastErrno{as.lastErrno}, lastE2SARError{as.lastE2SARError}
                     {}
             };

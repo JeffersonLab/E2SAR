@@ -98,7 +98,7 @@ Today the feeder pops an item and `post()`s it to `boost::asio::thread_pool` (`s
 - Usage: `meson setup -Dretransmit=true build`, or `meson configure build -Dretransmit=true`.
 - Add a way to tell at runtime whether retransmit was compiled in, e.g. a `static constexpr bool Segmenter::retransmitEnabled()`. Print it in the `e2sar_perf` / `e2sar_ft` startup output, and print a warning if the retry flags are set on a build that ignores them.
 - **Until Tasks 3 and 4 land (so in rc2), only the plain `sendmsg` path retries.** If retransmit is compiled in and `sendmmsg` or `liburing_send` is selected, `e2sar_perf` / `e2sar_ft` print a warning that retries don't apply on that path. Say the same in the doc comments for `maxSendRetries` / `retryBackoffUs` and in the Meson option description. Remove each path's warning when its task lands.
-- CI (`.github/workflows/Step2b-e2sar-artifact.yml`): add a `-Dretransmit=true -Dsend_fault_injection=true` build that runs the `unit` suite, so the `#ifdef` code keeps compiling and the fault-injection tests run.
+- CI: no changes (decided 2026-12-07). CI only builds and packages; tests, including the `-Dretransmit=true -Dsend_fault_injection=true` builds, are run manually.
 
 ### Test bed for provoking `ENOBUFS` (Linux, root; used by every task)
 
@@ -112,8 +112,15 @@ ip addr add 10.203.0.1/24 dev e2s0 && ip link set e2s0 mtu 9000 up
 ip netns exec e2sar-rx ip addr add 10.203.0.2/24 dev e2s1
 ip netns exec e2sar-rx ip link set e2s1 mtu 9000 up
 ip netns exec e2sar-rx ip link set lo up
-tc qdisc replace dev e2s0 root tbf rate 2gbit burst 64kb limit 256kb
+tc qdisc replace dev e2s0 root tbf rate 2gbit burst 64kb limit 64kb
 ```
+
+**Sizing (verified 2026-12-07 in a privileged `ibaldin/e2sar-dev` container on colima):**
+- The `tbf` `limit` must be smaller than the socket's effective `SO_SNDBUF`. Otherwise the sender blocks on its socket buffer and the queue never overflows. With the default `net.core.wmem_max` (212992, so `SO_SNDBUF` ≤ 425984), a 256 KB limit gave no `ENOBUFS` at all.
+- A 64 KB limit reproduced #203. Without `IP_RECVERR`, 20000 `send()` calls all succeeded, but only 883 went out, and `SndbufErrors` rose by 19117. With `IP_RECVERR`, `send()` returned `ENOBUFS` 18632 times, matching `SndbufErrors` exactly.
+- The Segmenter refuses to open a send socket if the kernel grants less than `sndSocketBufSize` (default 3 MB). Either pass `e2sar_perf --bufsize` ≤ 425984, or raise `net.core.wmem_max` on the host. In a container, `net.core.wmem_max` isn't visible in the container's netns, so raise it on the VM, e.g. `colima ssh -- sudo sysctl -w net.core.wmem_max=...`.
+- The container needs `--privileged` (for netns, veth and `tc`) and `apt-get install iproute2`. To compile the `liburing` path, it also needs `liburing-dev`.
+- io_uring can't run in the x86-64 image on Apple silicon: `io_uring_setup` returns `ENOSYS` under x86 emulation. Runtime tests of the `liburing` path need a native Linux host.
 
 Run the `e2sar_perf` receiver inside `e2sar-rx` and the sender outside it, with `--rate -1` (unlimited). Compare the `e2sar_perf` counters with the `Udp:` counters in `/proc/net/snmp` (`OutDatagrams`, `SndbufErrors`) and with `tc -s qdisc show dev e2s0`:
 
@@ -177,6 +184,7 @@ IPv6 sockets use `IPPROTO_IPV6` / `IPV6_RECVERR`. Do the same in `SyncThreadStat
 **Decided 2026-12-07:** rc2 changes the `liburing` path as little as possible.
 
 - `_reap()` stores `lastErrno = -res` instead of `res` (`:218`). Today a negative errno is stored, and it prints as "Unknown error -105". The existing `errCnt++` per failed CQE stays. It already fits the new definition, because nothing on this path is retried.
+- The same sign bug in `_open()`: a failed `io_uring_register_files()` also stores `lastErrno = -ret`.
 - Check the return value of `io_uring_submit()` (`:845`). If it is negative: `errCnt++`, `lastErrno = -ret`. The rings use `IORING_SETUP_SQPOLL` (`:136`), so the SQEs are already in the ring when submit fails. The failure means the kernel's polling thread couldn't be woken, not that datagrams were dropped; they go out on a later submit. `errCnt++` is kept anyway so the failure is visible.
 - The rest of the `liburing` accounting moves to Task 4 (see 4.0). Until then, on `liburing`:
   - `msgCnt` counts *submitted* datagrams, not accepted ones.
@@ -218,9 +226,12 @@ Add `unsentCnt` and `retryCnt` to `AtomicStats`, to `ReportedStats` (including i
   - on Linux, `lastErrno == ECONNREFUSED`.
 
   The timing depends on when the ICMP arrives, so assert the invariant, not exact counts. With `-o liburing_send` in rc2, the invariant holds trivially. Assert only `errCnt > 0` and `lastErrno == ECONNREFUSED`, and send enough events that the earlier CQEs get reaped.
+  The environment variable `E2SAR_TEST_OPT` selects the send path. `test/meson.build` registers `DPSegSendErrTests` (plain) and, where available, `DPSegSendErrSendmmsgTests` in the `unit` suite, and `DPSegSendErrLiburingTests` in a separate `liburing` suite (`meson test --suite liburing`), because io_uring doesn't run under x86 emulation or Docker's default seccomp profile. On `sendmmsg`, a short count drops the kernel's error, so the test accepts `lastE2SARError == SocketError` in place of `lastErrno == ECONNREFUSED`.
 - **Test bed:** the "After Task 1" row, on all three paths: plain, `-o sendmmsg`, `-o liburing_send`. On `liburing` in rc2, only `errCnt ≈ ΔSndbufErrors` applies.
 
 **Acceptance:** the invariant holds on every path, `e2sar_perf` no longer stops at the first error, and the default build has no retries.
+
+**Verified 2026-12-07** in the container test bed, with 300 events of 1 MB (35400 datagrams at MTU 9000): plain path `msgCnt` 51 = Δ`OutDatagrams` 51, `errCnt` 300 = Δ`SndbufErrors` 300, `msgCnt + unsentCnt` = 35400, receiver got 51 datagrams; `sendmmsg` 81 = 81, 300 = 300, 35400, receiver got 81.
 
 ---
 

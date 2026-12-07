@@ -107,13 +107,23 @@ class Segmenter:
 
     @property
     def send_count(self) -> int:
-        """Number of data frames sent."""
+        """Number of data frames accepted by the kernel."""
         return self._seg.getSendStats().msgCnt
 
     @property
     def send_errors(self) -> int:
-        """Number of send errors encountered."""
+        """Number of final send failures encountered."""
         return self._seg.getSendStats().errCnt
+
+    @property
+    def send_unsent(self) -> int:
+        """Number of data frames never accepted by the kernel."""
+        return self._seg.getSendStats().unsentCnt
+
+    @property
+    def send_retries(self) -> int:
+        """Number of retransmission attempts (0 unless built with -Dretransmit=true)."""
+        return self._seg.getSendStats().retryCnt
 
     def close(self) -> None:
         """Stop threads and release resources. Idempotent."""

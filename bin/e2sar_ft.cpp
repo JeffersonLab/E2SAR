@@ -307,7 +307,9 @@ result<int> traversePaths(Segmenter* seg, const std::vector<std::string>& filePa
 
     auto stats = seg->getSendStats();
 
-    std::cout << "Completed, " << stats.msgCnt << " frames sent, " << stats.errCnt << " errors" << std::endl;
+    // frames sent are the ones accepted by the kernel (submitted, with liburing_send)
+    std::cout << "Completed, " << stats.msgCnt << " frames sent, " << stats.errCnt << " errors, " <<
+        stats.unsentCnt << " frames unsent, " << stats.retryCnt << " retries" << std::endl;
     if (stats.errCnt != 0)
     {
         if (stats.lastE2SARError != E2SARErrorc::NoError)

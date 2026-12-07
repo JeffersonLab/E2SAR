@@ -131,7 +131,7 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
     std::cout << "Sending " << numEvents << " event buffers" << std::endl;
     std::cout << "Using interface " << (s.getIntf() == "" ? "unknown"s : s.getIntf()) << std::endl;
     std::cout << "Using MTU " << s.getMTU() << std::endl;
-    u_int32_t expectedFrames = numEvents * ((eventBufSize + s.getMTU() - getTotalHeaderLength(s.isUsingIPv6()) - 1)/ (s.getMTU() - getTotalHeaderLength(s.isUsingIPv6())));
+    u_int64_t expectedFrames = static_cast<u_int64_t>(numEvents) * ((eventBufSize + s.getMTU() - getTotalHeaderLength(s.isUsingIPv6()) - 1)/ (s.getMTU() - getTotalHeaderLength(s.isUsingIPv6())));
 
     if (s.getMaxPldLen() < eventPldStart.size() + eventPldEnd.size())
         return E2SARErrorInfo{E2SARErrorc::LogicError, "MTU is too short to send needed payload"};
@@ -194,10 +194,9 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
     {
         auto stats = s.getSendStats();
 
-        // check if we can exit - either all events left the queue or
-        // there are errors
-        if ((expectedFrames == stats.msgCnt) ||
-            (stats.errCnt > 0))
+        // check if we can exit - every datagram was either accepted by the
+        // kernel or given up on
+        if (stats.msgCnt + stats.unsentCnt >= expectedFrames)
             break;
     }
     auto sendEndTime = boost::chrono::high_resolution_clock::now();
@@ -207,7 +206,9 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
         std::cout << "WARNING: Fewer packets than expected have been sent (" << stats.msgCnt << " of " << 
             expectedFrames << ")." << std::endl;
 
-    std::cout << "Completed, " << stats.msgCnt << " packets sent, " << stats.errCnt << " errors" << std::endl;
+    // packets sent are the ones accepted by the kernel (submitted, with liburing_send)
+    std::cout << "Completed, " << stats.msgCnt << " packets sent, " << stats.errCnt << " errors, " <<
+        stats.unsentCnt << " packets unsent, " << stats.retryCnt << " retries" << std::endl;
     if (stats.errCnt != 0)
     {
         if (stats.lastE2SARError != E2SARErrorc::NoError)

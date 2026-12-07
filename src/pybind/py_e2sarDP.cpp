@@ -236,6 +236,8 @@ void init_e2sarDP_segmenter(py::module_ &m) {
         std::unique_ptr<Segmenter::ReportedStats, py::nodelete>>(seg, "ReportedStats")
             .def_readonly("msgCnt", &Segmenter::ReportedStats::msgCnt)
             .def_readonly("errCnt", &Segmenter::ReportedStats::errCnt)
+            .def_readonly("unsentCnt", &Segmenter::ReportedStats::unsentCnt)
+            .def_readonly("retryCnt", &Segmenter::ReportedStats::retryCnt)
             .def_readonly("lastErrno", &Segmenter::ReportedStats::lastErrno)
             .def_readonly("lastE2SARError", &Segmenter::ReportedStats::lastE2SARError);
 

@@ -76,6 +76,12 @@ e2sar_rcvbadhdr_test = executable('e2sar_rcvbadhdr_test', 'e2sar_rcvbadhdr_test.
 		            link_args: linker_flags,
                             dependencies: [boost_dep, thread_dep, grpc_dep, protobuf_dep, grpc_hdr_dep])
 
+e2sar_segsenderr_test = executable('e2sar_segsenderr_test', 'e2sar_segsenderr_test.cpp',
+                            include_directories: inc,
+                            link_with: libe2sar,
+		            link_args: linker_flags,
+                            dependencies: [boost_dep, thread_dep, grpc_dep, protobuf_dep, grpc_hdr_dep])
+
 e2sar_opt_test =  executable('e2sar_opt_test', 'e2sar_opt_test.cpp',
                             include_directories: inc,
                             link_with: libe2sar,
@@ -98,6 +104,15 @@ test('DPReasTests', e2sar_reas_test, suite: 'unit')
 test('DPReasBadHdrTests', e2sar_rcvbadhdr_test, suite: 'unit')
 test('NetUtilTests', e2sar_netutil_test, suite: 'unit')
 test('OptTests', e2sar_opt_test, suite: 'unit')
+test('DPSegSendErrTests', e2sar_segsenderr_test, suite: 'unit')
+if sendmmsg_available
+        test('DPSegSendErrSendmmsgTests', e2sar_segsenderr_test, env: ['E2SAR_TEST_OPT=sendmmsg'], suite: 'unit')
+endif
+# needs a kernel that permits io_uring (not x86 emulation, not Docker's default seccomp profile):
+# run with 'meson test --suite liburing'
+if liburing_available
+        test('DPSegSendErrLiburingTests', e2sar_segsenderr_test, env: ['E2SAR_TEST_OPT=liburing_send'], suite: 'liburing')
+endif
 # these tests require a live instance of control plane
 test('LBCPLiveTests', e2sar_lbcp_live_test, suite: 'live')
 test('DPSyncLiveTests', e2sar_sync_live_test, suite: 'live')

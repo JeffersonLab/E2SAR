@@ -93,12 +93,14 @@ BOOST_AUTO_TEST_CASE(DPSegTest1)
     std::cout << "Sent " << syncStats.msgCnt << " sync frames" << std::endl;
     BOOST_CHECK(syncStats.msgCnt >= 10);
     BOOST_CHECK(syncStats.errCnt == 0);
+    BOOST_CHECK(syncStats.unsentCnt == 0);
 
     // check the send stats
     std::cout << "Sent " << sendStats.msgCnt << " data frames" << std::endl;
     // send 5 event messages and no errors
     BOOST_CHECK(sendStats.msgCnt == 5);
     BOOST_CHECK(sendStats.errCnt == 0);
+    BOOST_CHECK(sendStats.unsentCnt == 0);
 
     // stop threads and exit
 }
@@ -170,12 +172,14 @@ BOOST_AUTO_TEST_CASE(DPSegTest2)
     std::cout << "Sent " << syncStats.msgCnt << " sync frames" << std::endl;
     BOOST_CHECK(syncStats.msgCnt >= 10);
     BOOST_CHECK(syncStats.errCnt == 0);
+    BOOST_CHECK(syncStats.unsentCnt == 0);
 
     // check the send stats
     std::cout << "Sent " << sendStats.msgCnt << " data frames" << std::endl;
     // send 5 event messages and no errors
     BOOST_CHECK(sendStats.msgCnt == 10);
     BOOST_CHECK(sendStats.errCnt == 0);
+    BOOST_CHECK(sendStats.unsentCnt == 0);
 
     // stop threads and exit
 }
@@ -249,12 +253,14 @@ BOOST_AUTO_TEST_CASE(DPSegTest3)
     std::cout << "Sent " << syncStats.msgCnt << " sync frames" << std::endl;
     BOOST_CHECK(syncStats.msgCnt >= 10);
     BOOST_CHECK(syncStats.errCnt == 0);
+    BOOST_CHECK(syncStats.unsentCnt == 0);
 
     // check the send stats
     std::cout << "Sent " << sendStats.msgCnt << " data frames" << std::endl;
     // send 5 event messages and no errors
     BOOST_CHECK(sendStats.msgCnt == 10);
     BOOST_CHECK(sendStats.errCnt == 0);
+    BOOST_CHECK(sendStats.unsentCnt == 0);
 
     // stop threads and exit
 }
@@ -333,12 +339,14 @@ BOOST_AUTO_TEST_CASE(DPSegTest4)
     std::cout << "Sent " << syncStats.msgCnt << " sync frames" << std::endl;
     BOOST_CHECK(syncStats.msgCnt >= 10);
     BOOST_CHECK(syncStats.errCnt == 0);
+    BOOST_CHECK(syncStats.unsentCnt == 0);
 
     // check the send stats
     std::cout << "Sent " << sendStats.msgCnt << " data frames" << std::endl;
     // send 5 event messages and no errors
     BOOST_CHECK(sendStats.msgCnt == 10);
     BOOST_CHECK(sendStats.errCnt == 0);
+    BOOST_CHECK(sendStats.unsentCnt == 0);
 
     // stop threads and exit
 }
