@@ -19,7 +19,8 @@ endif
 
 # check for both kernel capability and liburing-dev presence
 linker_flags = []
-if compiler.has_header('liburing.h') and compiler.has_header('linux/io_uring.h')
+liburing_available = compiler.has_header('liburing.h') and compiler.has_header('linux/io_uring.h')
+if liburing_available
         add_project_arguments('-DLIBURING_AVAILABLE', language: ['cpp'])
 	linker_flags += ['-luring']
 endif
@@ -72,7 +73,8 @@ void f() {
 }
 '''
 
-if compiler.compiles(mmsgcode, name: 'sendmmsg check')
+sendmmsg_available = compiler.compiles(mmsgcode, name: 'sendmmsg check')
+if sendmmsg_available
         add_project_arguments('-DSENDMMSG_AVAILABLE', language: ['cpp'])
 endif
 
@@ -97,6 +99,16 @@ if compiler.compiles(sockoptnwritecode, name: 'setsockopt SO_NWRITE check')
 endif
 
 add_project_arguments(f'-DE2SAR_VERSION="' + meson.project_version() + '"', language:['cpp'])
+
+# limited retransmission of datagrams the kernel rejected (#203)
+if get_option('retransmit')
+        add_project_arguments('-DRETRANSMIT_ENABLED', language: ['cpp'])
+endif
+
+# test-only send fault injection hook (#203)
+if get_option('send_fault_injection')
+        add_project_arguments('-DE2SAR_SEND_FAULT_INJECTION', language: ['cpp'])
+endif
 
 # -Wall
 warning_level=1
@@ -166,4 +178,6 @@ summary({
 summary({
   'Build type': get_option('buildtype'),
   'C++ standard': get_option('cpp_std'),
+  'Retransmit': get_option('retransmit'),
+  'Send fault injection (test only)': get_option('send_fault_injection'),
 }, section: 'Configuration')

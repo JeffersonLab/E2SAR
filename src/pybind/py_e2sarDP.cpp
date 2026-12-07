@@ -104,6 +104,15 @@ void init_e2sarDP_segmenter(py::module_ &m) {
         .def_readwrite("numSendSockets", &Segmenter::SegmenterFlags::numSendSockets)
         .def_readwrite("sndSocketBufSize", &Segmenter::SegmenterFlags::sndSocketBufSize)
         .def_readwrite("rateGbps", &Segmenter::SegmenterFlags::rateGbps)
+        .def_readwrite("warmUpMs", &Segmenter::SegmenterFlags::warmUpMs)
+        .def_readwrite("eventQueueSize", &Segmenter::SegmenterFlags::eventQueueSize)
+        .def_readwrite("smooth", &Segmenter::SegmenterFlags::smooth)
+        .def_readwrite("syncV6", &Segmenter::SegmenterFlags::syncV6)
+        .def_readwrite("ticksAsREEventNum", &Segmenter::SegmenterFlags::ticksAsREEventNum)
+        .def_readwrite("lbHdrVersion", &Segmenter::SegmenterFlags::lbHdrVersion)
+        .def_readwrite("maxSendRetries", &Segmenter::SegmenterFlags::maxSendRetries)
+        .def_readwrite("retryBackoffUs", &Segmenter::SegmenterFlags::retryBackoffUs)
+        .def_readwrite("maxInFlight", &Segmenter::SegmenterFlags::maxInFlight)
         .def("getFromINI", &Segmenter::SegmenterFlags::getFromINI);
 
     // Constructor-simple
@@ -230,6 +239,8 @@ void init_e2sarDP_segmenter(py::module_ &m) {
         std::unique_ptr<Segmenter::ReportedStats, py::nodelete>>(seg, "ReportedStats")
             .def_readonly("msgCnt", &Segmenter::ReportedStats::msgCnt)
             .def_readonly("errCnt", &Segmenter::ReportedStats::errCnt)
+            .def_readonly("unsentCnt", &Segmenter::ReportedStats::unsentCnt)
+            .def_readonly("retryCnt", &Segmenter::ReportedStats::retryCnt)
             .def_readonly("lastErrno", &Segmenter::ReportedStats::lastErrno)
             .def_readonly("lastE2SARError", &Segmenter::ReportedStats::lastE2SARError);
 
@@ -240,6 +251,8 @@ void init_e2sarDP_segmenter(py::module_ &m) {
     seg.def("getMTU", &Segmenter::getMTU);
     seg.def("getMaxPldLen", &Segmenter::getMaxPldLen);
     seg.def("stopThreads", &Segmenter::stopThreads);
+    // whether limited retransmission was compiled in (-Dretransmit=true)
+    seg.def_static("retransmitEnabled", &Segmenter::retransmitEnabled);
 }
 
 
@@ -261,12 +274,12 @@ void init_e2sarDP_reassembler(py::module_ &m) {
         .def_readwrite("setPoint", &Reassembler::ReassemblerFlags::setPoint)
         .def_readwrite("epoch_ms", &Reassembler::ReassemblerFlags::epoch_ms)
         .def_readwrite("portRange", &Reassembler::ReassemblerFlags::portRange)
-        .def_readwrite("withLBHeader", &Reassembler::ReassemblerFlags::withLBHeader)
         .def_readwrite("eventTimeout_ms", &Reassembler::ReassemblerFlags::eventTimeout_ms)
         .def_readwrite("rcvSocketBufSize", &Reassembler::ReassemblerFlags::rcvSocketBufSize)
         .def_readwrite("weight", &Reassembler::ReassemblerFlags::weight)
         .def_readwrite("min_factor", &Reassembler::ReassemblerFlags::min_factor)
         .def_readwrite("max_factor", &Reassembler::ReassemblerFlags::max_factor)
+        .def_readwrite("reportStats", &Reassembler::ReassemblerFlags::reportStats)
         .def("getFromINI", &Reassembler::ReassemblerFlags::getFromINI);
 
     // Constructor-simple

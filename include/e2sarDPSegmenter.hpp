@@ -72,13 +72,22 @@ namespace e2sar
             // WARNING: Incompatible with optimizations that send entire batches of 
             // frames to the kernel, i.e. sendMmsg and io_uring
             const bool smooth;
-            // use multiple destination ports (for back-to-back testing only)
-            const bool multiPort;
             // which LB header version are we using
             const u_int8_t lbHdrVersion;
+            // sync address family: false=IPv4 (default), true=IPv6
+            const bool syncV6;
 
-            // Max size of internal queue holding events to be sent. 
-            static constexpr size_t QSIZE{2047};
+            // limited retransmission (#203), only used when built with -Dretransmit=true:
+            // attempts per datagram the kernel rejected before the rest of the event is abandoned
+            const u_int32_t maxSendRetries;
+            // fixed sleep between attempts in microseconds
+            const u_int32_t retryBackoffUs;
+            // most events handed to the send threads at a time. While all are taken, the
+            // send thread stops taking events off eventQueue, so a stalled link fills the
+            // queue and addToSendQueue() reports it to the producer.
+            const size_t maxInFlight;
+            // events currently handed to the send threads
+            std::atomic<size_t> inFlightEvents{0};
 
             // size of CQE batch we peek
             static constexpr unsigned cqeBatchSize{100};
@@ -98,7 +107,7 @@ namespace e2sar
             };
 
             // Fast, lock-free, wait-free queue (supports multiple producers/consumers)
-            boost::lockfree::queue<EventQueueItem*, boost::lockfree::fixed_sized<true>> eventQueue{QSIZE};
+            boost::lockfree::queue<EventQueueItem*, boost::lockfree::fixed_sized<true>> eventQueue;
 
 #ifdef LIBURING_AVAILABLE
             std::vector<struct io_uring> rings;
@@ -147,10 +156,15 @@ namespace e2sar
              * and sync messages
              */
             struct AtomicStats {
-                // sync messages sent
+                // datagrams accepted by the kernel
                 std::atomic<u_int64_t> msgCnt{0}; 
-                // sync errors seen on send
+                // final send failures (a retried attempt is not counted here) and socket setup errors
                 std::atomic<u_int64_t> errCnt{0};
+                // datagrams never accepted by the kernel: the failing one and the rest
+                // of the event abandoned after it
+                std::atomic<u_int64_t> unsentCnt{0};
+                // retransmission attempts (stays 0 unless built with -Dretransmit=true)
+                std::atomic<u_int64_t> retryCnt{0};
                 // last error code
                 std::atomic<int> lastErrno{0};
                 // last e2sar error
@@ -325,19 +339,30 @@ namespace e2sar
             /**
              * Structure in which statistics are reported back to user, sync
              * and send stats are identical so same structure is used.
-             *  - u_int64_t msgCnt; // fragments sent
-             *  - u_int64_t errCnt; // errors encountered on send
+             *  - u_int64_t msgCnt; // datagrams accepted by the kernel (with the liburing_send
+             *    optimization: datagrams submitted to the ring)
+             *  - u_int64_t errCnt; // final send failures, i.e. failures after which the Segmenter
+             *    gave up on a datagram (a retried attempt is counted in retryCnt instead), plus
+             *    socket setup errors
+             *  - u_int64_t unsentCnt; // datagrams never accepted by the kernel: the failing one plus
+             *    the rest of its event, which is abandoned after a final failure. Once events have left
+             *    the Segmenter, msgCnt + unsentCnt equals the number of datagrams in those events.
+             *  - u_int64_t retryCnt; // retransmission attempts of datagrams the kernel rejected
+             *    (e.g. with ENOBUFS). Always 0 unless built with -Dretransmit=true.
              *  - int lastErrno; // last errno recorded, use strerror() to get error message
              *  - E2SARErrorc lastE2SARError; // last recorded E2SAR error (use make_error_code(stats.lastE2SARError).message())
              */
             struct ReportedStats {
                 u_int64_t msgCnt;
                 u_int64_t errCnt;
+                u_int64_t unsentCnt;
+                u_int64_t retryCnt;
                 int lastErrno;
                 E2SARErrorc lastE2SARError;
 
                 ReportedStats() = delete;
                 ReportedStats(const AtomicStats &as): msgCnt{as.msgCnt}, errCnt{as.errCnt},
+                    unsentCnt{as.unsentCnt}, retryCnt{as.retryCnt},
                     lastErrno{as.lastErrno}, lastE2SARError{as.lastE2SARError}
                     {}
             };
@@ -354,6 +379,8 @@ namespace e2sar
              * - mtu - size of the MTU to attempt to fit the segmented data in (must accommodate
              * IP, UDP and LBRE headers). Value of 0 means auto-detect based on MTU of outgoing interface
              * - Linux only {1500}
+             * - eventQueueSize - sie of the queue used to send events. Default 2047 is generous, but
+             * in a situation where events are large and fast-coming, can overwhelm the host RAM.
              * - numSendSockets - number of sockets/source ports we will be sending data from. The
              * more, the more randomness the LAG will see in delivering to different FPGA ports. {4}
              * - sndSocketBufSize - socket buffer size for sending set via SO_SNDBUF setsockopt. Note
@@ -361,33 +388,48 @@ namespace e2sar
              * - rateGbps - send rate as floating point expression in Gbps. Negative value means unlimited. {-1.0}
              * - smooth - shape on a per sendmsg() call rather than after every event, doesn't work for
              * send optimizations and only works at low speeds (~<3Gbps) {false}
-             * - multiPort - use numSendSockets consecutive destination ports starting from EjfatURI data port, 
-             * rather than a single port; source ports are still randomized  {false}
              * - ticksAsREEventNum - override the RE event number field with the same event number as LB event number
              * which is a tick, primarily good for debugging {false}
              * - lbHdrVersion - version of the LB header to be used (2 or 3 are valid) {2}
+             * - syncV6 - use IPv6 sync address; false (default) always selects IPv4 sync regardless of dpV6 {false}
+             * - maxSendRetries - with retransmission compiled in (-Dretransmit=true), how many times a
+             * datagram the kernel rejected with a transient error (ENOBUFS, EAGAIN, EINTR) is sent again
+             * before the rest of its event is abandoned. Only the rejected datagram is resent, so the
+             * receiver never sees duplicates. Ignored in builds without retransmission. For now only
+             * the default sendmsg path retries, not the sendmmsg or liburing_send optimizations {20}
+             * - retryBackoffUs - with retransmission compiled in, fixed sleep between retries in
+             * microseconds {200}
+             * - maxInFlight - with retransmission compiled in, the most events handed to the send
+             * threads at a time. While all are taken (e.g. because a send thread is retrying) events
+             * stay on the send queue, it fills up and addToSendQueue() returns MemoryError, which tells
+             * the producer to slow down. 0 means numSendSockets, one event per send thread {0}
              */
-            struct SegmenterFlags 
+            struct SegmenterFlags
             {
-                bool dpV6; 
+                bool dpV6;
                 bool connectedSocket;
                 bool useCP;
                 u_int16_t warmUpMs;
                 u_int16_t syncPeriodMs;
                 u_int16_t syncPeriods;
                 u_int16_t mtu;
+                size_t eventQueueSize;
                 size_t numSendSockets;
                 int sndSocketBufSize;
                 float rateGbps;
                 bool smooth;
-                bool multiPort;
                 bool ticksAsREEventNum;
-                u_int8_t lbHdrVersion; 
+                u_int8_t lbHdrVersion;
+                bool syncV6;
+                u_int32_t maxSendRetries;
+                u_int32_t retryBackoffUs;
+                size_t maxInFlight;
 
                 SegmenterFlags(): dpV6{false}, connectedSocket{true},
                     useCP{true}, warmUpMs{1000}, syncPeriodMs{1000}, syncPeriods{2}, mtu{1500},
-                    numSendSockets{4}, sndSocketBufSize{1024*1024*3}, rateGbps{-1.0}, smooth{false}, 
-                    multiPort{false}, ticksAsREEventNum{false}, lbHdrVersion{lbhdrVersion2} {}
+                    eventQueueSize{2047}, numSendSockets{4},sndSocketBufSize{1024*1024*3}, rateGbps{-1.0}, smooth{false},
+                    ticksAsREEventNum{false}, lbHdrVersion{lbhdrVersion2}, syncV6{false},
+                    maxSendRetries{20}, retryBackoffUs{200}, maxInFlight{0} {}
                 /**
                  * Initialize flags from an INI file
                  * @param iniFile - path to the INI file
@@ -486,6 +528,60 @@ namespace e2sar
                 boost::any cbArg = nullptr) noexcept;
 
             /**
+             * Whether limited retransmission was compiled in (meson -Dretransmit=true).
+             * Without it the maxSendRetries, retryBackoffUs and maxInFlight flags are ignored.
+             */
+            static constexpr bool retransmitEnabled() noexcept
+            {
+#ifdef RETRANSMIT_ENABLED
+                return true;
+#else
+                return false;
+#endif
+            }
+
+#ifdef E2SAR_SEND_FAULT_INJECTION
+            /**
+             * TEST ONLY (meson -Dsend_fault_injection=true): make every Nth sendmsg() attempt
+             * fail with ENOBUFS without sending anything. Applies to all Segmenters in the
+             * process. Resets the attempt and injected-fault counters.
+             * @param n - fail every Nth attempt; 0 turns injection off
+             */
+            static void setSendFaultEveryN(u_int32_t n) noexcept
+            {
+                sendFaultEveryN = 0;
+                sendFaultAttempts = 0;
+                sendFaultsInjected = 0;
+                sendFaultEveryN = n;
+            }
+
+            /**
+             * TEST ONLY: number of send failures injected since the last setSendFaultEveryN()
+             */
+            static u_int64_t getInjectedFaults() noexcept
+            {
+                return sendFaultsInjected;
+            }
+        private:
+            static inline std::atomic<u_int32_t> sendFaultEveryN{0};
+            static inline std::atomic<u_int64_t> sendFaultAttempts{0};
+            static inline std::atomic<u_int64_t> sendFaultsInjected{0};
+
+            // true if this send attempt must fail
+            static bool injectSendFault() noexcept
+            {
+                u_int32_t n = sendFaultEveryN;
+                if (n == 0)
+                    return false;
+                if ((++sendFaultAttempts % n) != 0)
+                    return false;
+                sendFaultsInjected++;
+                return true;
+            }
+        public:
+#endif
+
+            /**
              * Get a ReportedStats structure of sync statistics.
              */
             inline const ReportedStats getSyncStats() const noexcept
@@ -535,20 +631,22 @@ namespace e2sar
             /*
             * Tell threads to stop
             */ 
-            inline void stopThreads() 
+            inline void stopThreads()
             {
                 if (not threadsStop)
                 {
-                    // wait until queue empties
-                    while (not eventQueue.empty()) {}
-                    
-                    // tell sending threads to stop and
-                    // wait till they are done
+                    // wait until queue empties (only if send thread was started)
+                    if (sendThreadState.threadObj.joinable())
+                        while (not eventQueue.empty()) {}
+
+                    // tell sending threads to stop and wait till they are done
                     threadsStop = true;
-                    sendThreadState.threadObj.join();
+                    if (sendThreadState.threadObj.joinable())
+                        sendThreadState.threadObj.join();
                     // now we can stop the sync thread
                     syncThreadStop = true;
-                    syncThreadState.threadObj.join();
+                    if (syncThreadState.threadObj.joinable())
+                        syncThreadState.threadObj.join();
                 }
             }
         private:

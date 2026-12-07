@@ -22,6 +22,8 @@ using namespace e2sar;
 // app-level stats
 std::atomic<u_int64_t> mangledEvents{0};
 std::atomic<u_int64_t> receivedWithError{0};
+// events that found the send queue full at least once (backpressure)
+u_int64_t queueFullEvents{0};
 
 // event payload
 auto eventPldStart = "This is a start of event payload"s;
@@ -131,7 +133,7 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
     std::cout << "Sending " << numEvents << " event buffers" << std::endl;
     std::cout << "Using interface " << (s.getIntf() == "" ? "unknown"s : s.getIntf()) << std::endl;
     std::cout << "Using MTU " << s.getMTU() << std::endl;
-    u_int32_t expectedFrames = numEvents * ((eventBufSize + s.getMTU() - getTotalHeaderLength(s.isUsingIPv6()) - 1)/ (s.getMTU() - getTotalHeaderLength(s.isUsingIPv6())));
+    u_int64_t expectedFrames = static_cast<u_int64_t>(numEvents) * ((eventBufSize + s.getMTU() - getTotalHeaderLength(s.isUsingIPv6()) - 1)/ (s.getMTU() - getTotalHeaderLength(s.isUsingIPv6())));
 
     if (s.getMaxPldLen() < eventPldStart.size() + eventPldEnd.size())
         return E2SARErrorInfo{E2SARErrorc::LogicError, "MTU is too short to send needed payload"};
@@ -169,6 +171,7 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
         }
 
         // put on queue with a callback to free this buffer
+        bool queueWasFull{false};
         while(threadsRunning)
         {
             // callbackPtr will be null by default and set to eventBuffer if oneEventBuffer wasn't passed in externally
@@ -179,7 +182,7 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
                 if (sendRes.error().code() == E2SARErrorc::MemoryError)
                 {
                     // unable to send, queue full, try again
-                    ;
+                    queueWasFull = true;
                 } else 
                 {
                     std::cout << "Unexpected error submitting event into the queue: " << sendRes.error().message() << std::endl;
@@ -187,6 +190,8 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
             } else
                 break;
         }
+        if (queueWasFull)
+            queueFullEvents++;
     }
 
     // measure this right after we exit the send loop
@@ -194,10 +199,9 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
     {
         auto stats = s.getSendStats();
 
-        // check if we can exit - either all events left the queue or
-        // there are errors
-        if ((expectedFrames == stats.msgCnt) ||
-            (stats.errCnt > 0))
+        // check if we can exit - every datagram was either accepted by the
+        // kernel or given up on
+        if (stats.msgCnt + stats.unsentCnt >= expectedFrames)
             break;
     }
     auto sendEndTime = boost::chrono::high_resolution_clock::now();
@@ -207,7 +211,10 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
         std::cout << "WARNING: Fewer packets than expected have been sent (" << stats.msgCnt << " of " << 
             expectedFrames << ")." << std::endl;
 
-    std::cout << "Completed, " << stats.msgCnt << " packets sent, " << stats.errCnt << " errors" << std::endl;
+    // packets sent are the ones accepted by the kernel (submitted, with liburing_send)
+    std::cout << "Completed, " << stats.msgCnt << " packets sent, " << stats.errCnt << " errors, " <<
+        stats.unsentCnt << " packets unsent, " << stats.retryCnt << " retries" << std::endl;
+    std::cout << queueFullEvents << " of " << numEvents << " events waited for space in the send queue" << std::endl;
     if (stats.errCnt != 0)
     {
         if (stats.lastE2SARError != E2SARErrorc::NoError)
@@ -371,7 +378,7 @@ int main(int argc, char **argv)
     float rateGbps;
     int sockBufSize;
     int durationSec;
-    bool withCP, multiPort, smooth, autoIP, validate, quiet, dpv6, realmalloc;
+    bool withCP, smooth, autoIP, validate, quiet, dpv6, realmalloc;
     std::string sndrcvIP;
     std::string iniFile;
     u_int16_t recvStartPort;
@@ -379,6 +386,10 @@ int main(int argc, char **argv)
     std::vector<std::string> optimizations;
     int numaNode;
     int eventTimeoutMS;
+    unsigned int rcvIovecSize;
+    u_int32_t maxSendRetries;
+    u_int32_t retryBackoffUs;
+    size_t maxInFlight;
 
     // define a simple clog-based logger
     defineClogLogger();
@@ -410,17 +421,23 @@ int main(int argc, char **argv)
     opts("ipv6,6", "force using IPv6 control plane address if URI specifies hostname (disables cert validation) [s,r]");
     opts("ipv4,4", "force using IPv4 control plane address if URI specifies hostname (disables cert validation) [s,r]");
     opts("dpv6", po::bool_switch()->default_value(false), "use IPv6 in the dataplane when initializing segmenter [s]. Assumes EJFAT_URI contains an IPv6 'data' address");
+    opts("syncv6", po::bool_switch()->default_value(false), "use IPv6 sync address (default is IPv4 regardless of dataplane family) [s]");
     opts("novalidate,v", po::bool_switch()->default_value(false), "don't validate server certificate [s,r]");
     opts("autoip", po::bool_switch()->default_value(false), "auto-detect dataplane outgoing ip address (conflicts with --ip; doesn't work for reassembler in back-to-back testing) [s,r]");
     opts("deq", po::value<size_t>(&readThreads)->default_value(1), "number of event dequeue threads in receiver (defaults to 1) [r]");
     opts("cores", po::value<std::vector<int>>(&coreList)->multitoken(), "optional list of cores to bind sender or receiver threads to; number of receiver threads is equal to the number of cores [s,r]");
-    opts("optimize,o", po::value<std::vector<std::string>>(&optimizations)->multitoken(), "a list of optimizations to turn on [s]");
+    opts("optimize,o", po::value<std::vector<std::string>>(&optimizations)->multitoken(), "a list of optimizations to turn on [s,r]");
     opts("numa", po::value<int>(&numaNode)->default_value(-1), "bind all memory allocation to this NUMA node (if >= 0) [s,r]");
-    opts("multiport", po::bool_switch()->default_value(false), "use consecutive destination ports instead of one port [s]");
     opts("smooth", po::bool_switch()->default_value(false), "use smooth shaping in the sender (only works without optimizations and at low sub 3-5Gbps rates!) [s]");
     opts("timeout", po::value<int>(&eventTimeoutMS)->default_value(500), "event timeout on reassembly in MS [r]");
     opts("quiet,q", po::bool_switch()->default_value(false), "quiet, do not print intermediate lost event statistics [r]");
     opts("realmalloc", po::bool_switch()->default_value(false), "use real mallocs to allocate event buffers, rather than reusing a buffer [s]");
+    opts("rcviovecsize", po::value<unsigned int>(&rcvIovecSize)->default_value(100), "if using recvmmsg optimization, this many packets will be received at once [r]");
+    opts("retries", po::value<u_int32_t>(&maxSendRetries)->default_value(20), "times a datagram rejected by the kernel (e.g. ENOBUFS) is sent again before its event is abandoned "
+        "(defaults to 20; only with -Dretransmit=true builds and without sendmmsg/liburing_send) [s]");
+    opts("retry-backoff", po::value<u_int32_t>(&retryBackoffUs)->default_value(200), "sleep between send retries in microseconds (defaults to 200; only with -Dretransmit=true builds) [s]");
+    opts("max-inflight", po::value<size_t>(&maxInFlight)->default_value(0), "most events handed to the send threads at a time, 0 means one per send socket "
+        "(defaults to 0; only with -Dretransmit=true builds) [s]");
 
 
     po::variables_map vm;
@@ -446,11 +463,12 @@ int main(int argc, char **argv)
         conflicting_options(vm, "send", "threads");
         conflicting_options(vm, "send", "period");
         conflicting_options(vm, "ipv4", "ipv6");
+        conflicting_options(vm, "recv", "syncv6");
         conflicting_options(vm, "send", "quiet");
+        conflicting_options(vm, "send", "rcviovecsize");
         option_dependency(vm, "recv", "ip");
         option_dependency(vm, "recv", "port");
         option_dependency(vm, "send", "ip");
-        conflicting_options(vm, "recv", "multiport");
         conflicting_options(vm, "recv", "smooth");
         conflicting_options(vm, "send", "timeout");
         conflicting_options(vm, "rate", "rateGbps");
@@ -483,8 +501,8 @@ int main(int argc, char **argv)
 
         std::cout << "A trivial loopback invocation sending 10 1MB events at 1Gbps looks like this" << std::endl;
         std::cout << "(start the receiver first, stop it with Ctrl-C when done): " << std::endl;
-        std::cout << "Receiver: e2sar_perf --ip '127.0.0.1' -r -u 'ejfat://token@127.0.0.1:18020/lb/36?data=127.0.0.1:10000'" << std::endl;
-        std::cout << "Sender:   e2sar_perf --ip '127.0.0.1' -s -u 'ejfat://token@127.0.0.1:18020/lb/36?data=127.0.0.1:10000' --rate 1" << std::endl;
+        std::cout << "Receiver: e2sar_perf --ip '127.0.0.1' -r -u 'ejfat://token@127.0.0.1:18020/lb/36?data=127.0.0.1:10000-10003'" << std::endl;
+        std::cout << "Sender:   e2sar_perf --ip '127.0.0.1' -s -u 'ejfat://token@127.0.0.1:18020/lb/36?data=127.0.0.1:10000-10003' --rate 1" << std::endl;
         return 0;
     }
 
@@ -510,7 +528,6 @@ int main(int argc, char **argv)
 
     withCP = vm["withcp"].as<bool>();
     autoIP = vm["autoip"].as<bool>();
-    multiPort = vm["multiport"].as<bool>();
     smooth = vm["smooth"].as<bool>();
     validate = not vm["novalidate"].as<bool>();
     quiet = vm["quiet"].as<bool>();
@@ -577,25 +594,45 @@ int main(int argc, char **argv)
                     sflags.numSendSockets = numSockets;
                 if (not vm["rate"].defaulted())
                     sflags.rateGbps = rateGbps;
-                if (not vm["multiport"].defaulted())
-                    sflags.multiPort = multiPort;
                 if (not vm["smooth"].defaulted())
                     sflags.smooth = smooth;
                 if (not vm["lbhdrversion"].defaulted())
                     sflags.lbHdrVersion = lbHdrVer;
                 if (not vm["dpv6"].defaulted())
                     sflags.dpV6 = dpv6;
-            } else {   
-                sflags.useCP = withCP; 
+                if (not vm["syncv6"].defaulted())
+                    sflags.syncV6 = vm["syncv6"].as<bool>();
+                if (not vm["retries"].defaulted())
+                    sflags.maxSendRetries = maxSendRetries;
+                if (not vm["retry-backoff"].defaulted())
+                    sflags.retryBackoffUs = retryBackoffUs;
+                if (not vm["max-inflight"].defaulted())
+                    sflags.maxInFlight = maxInFlight;
+            } else {
+                sflags.useCP = withCP;
                 sflags.mtu = mtu;
                 sflags.sndSocketBufSize = sockBufSize;
                 sflags.numSendSockets = numSockets;
                 sflags.rateGbps = rateGbps;
-                sflags.multiPort = multiPort;
                 sflags.smooth = smooth;
                 sflags.lbHdrVersion = lbHdrVer;
                 sflags.dpV6 = dpv6;
+                sflags.syncV6 = vm["syncv6"].as<bool>();
+                sflags.maxSendRetries = maxSendRetries;
+                sflags.retryBackoffUs = retryBackoffUs;
+                sflags.maxInFlight = maxInFlight;
             }
+
+            // retransmission settings only matter in -Dretransmit=true builds
+            if (not Segmenter::retransmitEnabled() && 
+                (not vm["retries"].defaulted() || not vm["retry-backoff"].defaulted() || not vm["max-inflight"].defaulted()))
+                std::cout << "WARNING: this E2SAR build has no retransmission (-Dretransmit=true), "
+                    "--retries, --retry-backoff and --max-inflight are ignored" << std::endl;
+            if (Segmenter::retransmitEnabled() && 
+                (Optimizations::isSelected(Optimizations::Code::sendmmsg) || 
+                 Optimizations::isSelected(Optimizations::Code::liburing_send)))
+                std::cout << "WARNING: retransmission only covers the default sendmsg send path, "
+                    "failed sends with sendmmsg or liburing_send are counted but not retried" << std::endl;
 
             // if using control plane
             if (sflags.useCP)
@@ -607,6 +644,8 @@ int main(int argc, char **argv)
                 // register senders
                 if (not autoIP)
                 {
+                    if (NetUtil::isNonRoutable(sndrcvIP))
+                        std::cerr << "WARNING: '" << sndrcvIP << "' appears to be a non-routable (private/loopback/link-local) address" << std::endl;
                     senders.push_back(sndrcvIP);
                     for (auto s: senders)
                         std::cout << s << " ";
@@ -633,12 +672,17 @@ int main(int argc, char **argv)
             }
 
             std::cout << "Control plane:                 " << (sflags.useCP ? "ON" : "OFF") << std::endl;
-            std::cout << "Multiple destination ports:    " << (sflags.multiPort ? "ON" : "OFF") << std::endl;
             std::cout << "Per frame rate smoothing:      " << (sflags.smooth ? "ON" : "OFF") << std::endl;
             std::cout << "Thread assignment to cores:    " << (vm.count("cores") ? "ON" : "OFF") << std::endl;
             std::cout << "Sending sockets/threads:       " << sflags.numSendSockets << std::endl;
             std::cout << "Explicit NUMA memory binding:  " << (numaNode >= 0 ? "ON" : "OFF") << std::endl;
             std::cout << "Using LB Header Version:       " << sflags.lbHdrVersion << std::endl;
+            std::cout << "Send retransmission:           ";
+            if (Segmenter::retransmitEnabled())
+                std::cout << "ON (up to " << sflags.maxSendRetries << " retries " << sflags.retryBackoffUs << " usec apart, " <<
+                    "up to " << (sflags.maxInFlight == 0 ? sflags.numSendSockets : sflags.maxInFlight) << " events in flight)" << std::endl;
+            else
+                std::cout << "OFF (not built with -Dretransmit=true)" << std::endl;
 
             std::cout << "Sending average bit rate is:   ";
             if (sflags.rateGbps > 0.) 
@@ -698,7 +742,6 @@ int main(int argc, char **argv)
                 if (not vm["withcp"].defaulted())
                 {
                     rflags.useCP = withCP;
-                    rflags.withLBHeader = not withCP;
                 }
                 if (not vm["bufsize"].defaulted()) 
                     rflags.rcvSocketBufSize = sockBufSize;
@@ -708,14 +751,16 @@ int main(int argc, char **argv)
                     rflags.validateCert = validate;
                 if (not vm["timeout"].defaulted())
                     rflags.eventTimeout_ms = eventTimeoutMS;
+                if (not vm["rcviovecsize"].defaulted())
+                    rflags.rcvIovecSize = rcvIovecSize;
             } else 
             {
                 rflags.useCP = withCP;
-                rflags.withLBHeader = not withCP;
                 rflags.rcvSocketBufSize = sockBufSize;
                 rflags.useHostAddress = preferHostAddr;
                 rflags.validateCert = validate;
                 rflags.eventTimeout_ms = eventTimeoutMS;
+                rflags.rcvIovecSize = rcvIovecSize;
             }
             std::cout << "Control plane:                 " << (rflags.useCP ? "ON" : "OFF") << std::endl;
             std::cout << "Thread assignment to cores:    " << (vm.count("cores") ? "ON" : "OFF") << std::endl;
@@ -724,6 +769,9 @@ int main(int argc, char **argv)
             std::cout << "Will run for:                  " << (durationSec ? std::to_string(durationSec) + " sec": "until Ctrl-C") << std::endl;
 
             try {
+
+                if (not autoIP and rflags.useCP and NetUtil::isNonRoutable(sndrcvIP))
+                    std::cerr << "WARNING: '" << sndrcvIP << "' appears to be a non-routable (private/loopback/link-local) address" << std::endl;
 
                 if (vm.count("cores"))
                 {
