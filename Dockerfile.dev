@@ -15,7 +15,9 @@ ENV DEPSDEB=e2sar-deps_${DEPSVER}_amd64.deb
 ENV BOOST_ROOT=/usr/local
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
 
-RUN apt-get -yq update && apt-get -yq install python3-pip build-essential autoconf cmake libtool pkg-config libglib2.0-dev ninja-build openssl libssl-dev libsystemd-dev protobuf-compiler libre2-dev gdb curl git vim
+# liburing-dev compiles in the liburing send/receive optimizations; iproute2 (ip, tc) is
+# needed for network namespace test beds (run the container with --privileged)
+RUN apt-get -yq update && apt-get -yq install python3-pip build-essential autoconf cmake libtool pkg-config libglib2.0-dev ninja-build openssl libssl-dev libsystemd-dev protobuf-compiler libre2-dev gdb curl git vim liburing-dev iproute2
 
 RUN pip3 install --break-system-packages pybind11 scapy meson
 
