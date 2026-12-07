@@ -279,7 +279,27 @@ Add the in-flight cap from *Shared definitions* in `SendThreadState::_threadBody
 - Add the fault-injection hook and `test/e2sar_segfault_test.cpp` for the `sendmsg` path, as described under *Fault-injection hook*.
 - Test bed, `-Dretransmit=true`, plain path: the "After Tasks 2–4" row.
 
+**As implemented (2026-12-07):**
+
+- `meson_options.txt` holds `retransmit` and `send_fault_injection`; both show up in the Meson configuration summary. Branch `origin/fec` adds its own `meson_options.txt` (`build_fec_tests`), so merging it conflicts on that file: keep both sets of options.
+- The Python wrapper `e2sar.segmenter.Segmenter` takes `max_send_retries`, `retry_backoff_us` and `max_in_flight`, and has a static `retransmit_enabled()`.
+- `e2sar_perf` and `e2sar_ft` print `Send retransmission: ON (...)` or `OFF (...)` at startup, and warn when the retry options are set in a build without retransmission, or when retransmission is on with `sendmmsg`/`liburing_send` selected.
+- `test/e2sar_segfault_test.cpp`, registered as `DPSegFaultTests`, has three cases:
+  - Test 1, N = 3: with retransmit on, `retryCnt == injected` and every event arrives intact (memcmp against a per-event pattern). With it off, every event fails at its third datagram, so `errCnt == injected` and `unsentCnt >= errCnt`.
+  - Test 2, N = 1: covers both the on and off variants of the plan.
+  - Test 3, retransmit only: the backpressure check. One event is stuck retrying with `maxInFlight = 1`. Later events are enqueued 1 ms apart, so an uncapped dispatcher would keep the queue empty. The queue must fill within `eventQueueSize + 1` events, and once the outage ends, every event arrives once. Verified as a mutation check: with the cap removed, the test fails (33 events enqueued, the queue never filled).
+
 **Acceptance:** in the test bed, the receiver gets every event with `unsentCnt == 0`. The producer sees `MemoryError` from `addToSendQueue()`, and throughput settles at the `tbf` rate.
+
+**Verified 2026-12-07** in the container test bed (`-Dretransmit=true`, plain path, MTU 9000, 1 MB events). The receiver runs under x86 emulation, so it overflows its own socket buffer at higher rates. The receiver namespace's `InDatagrams + RcvbufErrors` shows that every datagram the sender's kernel accepted arrived.
+
+| tbf rate | events | options | msgCnt / Δ`OutDatagrams` | retryCnt / Δ`SndbufErrors` | errCnt / unsentCnt | receiver `InDatagrams` + `RcvbufErrors` | events waited for queue space | throughput |
+|---|---|---|---|---|---|---|---|---|
+| 2 gbit | 300 | defaults | 35400 / 35400 | 15138 / 15138 | 0 / 0 | 32837 + 2563 | 0 (queue 2047) | 1.93 Gbps |
+| 500 mbit | 300 | defaults | 35103 / 35103 | 62242 / 62247 (incl. 5 final) | 5 / 297 | 34782 + 321 | 0 (queue 2047) | 0.50 Gbps |
+| 200 mbit | 200 | `eventQueueSize=32`, `--retries 100` | 23600 / 23600 | 98522 / 98522 | 0 / 0 | 23600 + 0, all events reassembled | 168 of 200 | 0.20 Gbps |
+
+The 500 mbit row shows the default retry budget (20 × 200 µs) running out when 4 threads compete for a slowly draining queue. The 200 mbit row meets the acceptance criteria. `e2sar_perf` now prints how many events found the send queue full.
 
 ---
 

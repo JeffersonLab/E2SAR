@@ -100,6 +100,16 @@ endif
 
 add_project_arguments(f'-DE2SAR_VERSION="' + meson.project_version() + '"', language:['cpp'])
 
+# limited retransmission of datagrams the kernel rejected (#203)
+if get_option('retransmit')
+        add_project_arguments('-DRETRANSMIT_ENABLED', language: ['cpp'])
+endif
+
+# test-only send fault injection hook (#203)
+if get_option('send_fault_injection')
+        add_project_arguments('-DE2SAR_SEND_FAULT_INJECTION', language: ['cpp'])
+endif
+
 # -Wall
 warning_level=1
 #add_project_arguments('-Wall -Wno-deprecated-declarations', language: ['cpp'])
@@ -168,4 +178,6 @@ summary({
 summary({
   'Build type': get_option('buildtype'),
   'C++ standard': get_option('cpp_std'),
+  'Retransmit': get_option('retransmit'),
+  'Send fault injection (test only)': get_option('send_fault_injection'),
 }, section: 'Configuration')

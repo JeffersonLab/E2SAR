@@ -22,6 +22,8 @@ using namespace e2sar;
 // app-level stats
 std::atomic<u_int64_t> mangledEvents{0};
 std::atomic<u_int64_t> receivedWithError{0};
+// events that found the send queue full at least once (backpressure)
+u_int64_t queueFullEvents{0};
 
 // event payload
 auto eventPldStart = "This is a start of event payload"s;
@@ -169,6 +171,7 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
         }
 
         // put on queue with a callback to free this buffer
+        bool queueWasFull{false};
         while(threadsRunning)
         {
             // callbackPtr will be null by default and set to eventBuffer if oneEventBuffer wasn't passed in externally
@@ -179,7 +182,7 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
                 if (sendRes.error().code() == E2SARErrorc::MemoryError)
                 {
                     // unable to send, queue full, try again
-                    ;
+                    queueWasFull = true;
                 } else 
                 {
                     std::cout << "Unexpected error submitting event into the queue: " << sendRes.error().message() << std::endl;
@@ -187,6 +190,8 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
             } else
                 break;
         }
+        if (queueWasFull)
+            queueFullEvents++;
     }
 
     // measure this right after we exit the send loop
@@ -209,6 +214,7 @@ result<int> sendEvents(Segmenter &s, EventNum_t startEventNum, size_t numEvents,
     // packets sent are the ones accepted by the kernel (submitted, with liburing_send)
     std::cout << "Completed, " << stats.msgCnt << " packets sent, " << stats.errCnt << " errors, " <<
         stats.unsentCnt << " packets unsent, " << stats.retryCnt << " retries" << std::endl;
+    std::cout << queueFullEvents << " of " << numEvents << " events waited for space in the send queue" << std::endl;
     if (stats.errCnt != 0)
     {
         if (stats.lastE2SARError != E2SARErrorc::NoError)
@@ -381,6 +387,9 @@ int main(int argc, char **argv)
     int numaNode;
     int eventTimeoutMS;
     unsigned int rcvIovecSize;
+    u_int32_t maxSendRetries;
+    u_int32_t retryBackoffUs;
+    size_t maxInFlight;
 
     // define a simple clog-based logger
     defineClogLogger();
@@ -424,6 +433,11 @@ int main(int argc, char **argv)
     opts("quiet,q", po::bool_switch()->default_value(false), "quiet, do not print intermediate lost event statistics [r]");
     opts("realmalloc", po::bool_switch()->default_value(false), "use real mallocs to allocate event buffers, rather than reusing a buffer [s]");
     opts("rcviovecsize", po::value<unsigned int>(&rcvIovecSize)->default_value(100), "if using recvmmsg optimization, this many packets will be received at once [r]");
+    opts("retries", po::value<u_int32_t>(&maxSendRetries)->default_value(20), "times a datagram rejected by the kernel (e.g. ENOBUFS) is sent again before its event is abandoned "
+        "(defaults to 20; only with -Dretransmit=true builds and without sendmmsg/liburing_send) [s]");
+    opts("retry-backoff", po::value<u_int32_t>(&retryBackoffUs)->default_value(200), "sleep between send retries in microseconds (defaults to 200; only with -Dretransmit=true builds) [s]");
+    opts("max-inflight", po::value<size_t>(&maxInFlight)->default_value(0), "most events handed to the send threads at a time, 0 means one per send socket "
+        "(defaults to 0; only with -Dretransmit=true builds) [s]");
 
 
     po::variables_map vm;
@@ -588,6 +602,12 @@ int main(int argc, char **argv)
                     sflags.dpV6 = dpv6;
                 if (not vm["syncv6"].defaulted())
                     sflags.syncV6 = vm["syncv6"].as<bool>();
+                if (not vm["retries"].defaulted())
+                    sflags.maxSendRetries = maxSendRetries;
+                if (not vm["retry-backoff"].defaulted())
+                    sflags.retryBackoffUs = retryBackoffUs;
+                if (not vm["max-inflight"].defaulted())
+                    sflags.maxInFlight = maxInFlight;
             } else {
                 sflags.useCP = withCP;
                 sflags.mtu = mtu;
@@ -598,7 +618,21 @@ int main(int argc, char **argv)
                 sflags.lbHdrVersion = lbHdrVer;
                 sflags.dpV6 = dpv6;
                 sflags.syncV6 = vm["syncv6"].as<bool>();
+                sflags.maxSendRetries = maxSendRetries;
+                sflags.retryBackoffUs = retryBackoffUs;
+                sflags.maxInFlight = maxInFlight;
             }
+
+            // retransmission settings only matter in -Dretransmit=true builds
+            if (not Segmenter::retransmitEnabled() && 
+                (not vm["retries"].defaulted() || not vm["retry-backoff"].defaulted() || not vm["max-inflight"].defaulted()))
+                std::cout << "WARNING: this E2SAR build has no retransmission (-Dretransmit=true), "
+                    "--retries, --retry-backoff and --max-inflight are ignored" << std::endl;
+            if (Segmenter::retransmitEnabled() && 
+                (Optimizations::isSelected(Optimizations::Code::sendmmsg) || 
+                 Optimizations::isSelected(Optimizations::Code::liburing_send)))
+                std::cout << "WARNING: retransmission only covers the default sendmsg send path, "
+                    "failed sends with sendmmsg or liburing_send are counted but not retried" << std::endl;
 
             // if using control plane
             if (sflags.useCP)
@@ -643,6 +677,12 @@ int main(int argc, char **argv)
             std::cout << "Sending sockets/threads:       " << sflags.numSendSockets << std::endl;
             std::cout << "Explicit NUMA memory binding:  " << (numaNode >= 0 ? "ON" : "OFF") << std::endl;
             std::cout << "Using LB Header Version:       " << sflags.lbHdrVersion << std::endl;
+            std::cout << "Send retransmission:           ";
+            if (Segmenter::retransmitEnabled())
+                std::cout << "ON (up to " << sflags.maxSendRetries << " retries " << sflags.retryBackoffUs << " usec apart, " <<
+                    "up to " << (sflags.maxInFlight == 0 ? sflags.numSendSockets : sflags.maxInFlight) << " events in flight)" << std::endl;
+            else
+                std::cout << "OFF (not built with -Dretransmit=true)" << std::endl;
 
             std::cout << "Sending average bit rate is:   ";
             if (sflags.rateGbps > 0.) 

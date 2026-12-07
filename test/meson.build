@@ -82,6 +82,15 @@ e2sar_segsenderr_test = executable('e2sar_segsenderr_test', 'e2sar_segsenderr_te
 		            link_args: linker_flags,
                             dependencies: [boost_dep, thread_dep, grpc_dep, protobuf_dep, grpc_hdr_dep])
 
+# needs the test-only send fault injection hook (-Dsend_fault_injection=true)
+if get_option('send_fault_injection')
+        e2sar_segfault_test = executable('e2sar_segfault_test', 'e2sar_segfault_test.cpp',
+                            include_directories: inc,
+                            link_with: libe2sar,
+		            link_args: linker_flags,
+                            dependencies: [boost_dep, thread_dep, grpc_dep, protobuf_dep, grpc_hdr_dep])
+endif
+
 e2sar_opt_test =  executable('e2sar_opt_test', 'e2sar_opt_test.cpp',
                             include_directories: inc,
                             link_with: libe2sar,
@@ -107,6 +116,10 @@ test('OptTests', e2sar_opt_test, suite: 'unit')
 test('DPSegSendErrTests', e2sar_segsenderr_test, suite: 'unit')
 if sendmmsg_available
         test('DPSegSendErrSendmmsgTests', e2sar_segsenderr_test, env: ['E2SAR_TEST_OPT=sendmmsg'], suite: 'unit')
+endif
+# expected results depend on -Dretransmit
+if get_option('send_fault_injection')
+        test('DPSegFaultTests', e2sar_segfault_test, suite: 'unit')
 endif
 # needs a kernel that permits io_uring (not x86 emulation, not Docker's default seccomp profile):
 # run with 'meson test --suite liburing'

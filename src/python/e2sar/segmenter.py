@@ -30,6 +30,13 @@ class Segmenter:
         smooth: Shape rate per sendmsg() call rather than per event.
         ticks_as_re_event_num: Override RE event number with LB event number.
         lb_hdr_version: LB header version to use (2 or 3).
+        max_send_retries: How many times a datagram the kernel rejected with a
+            transient error (e.g. ENOBUFS) is sent again before the rest of its
+            event is abandoned. Ignored unless E2SAR was built with
+            ``-Dretransmit=true`` (see ``retransmit_enabled()``).
+        retry_backoff_us: Fixed sleep between retries in microseconds.
+        max_in_flight: Most events handed to the send threads at a time;
+            0 means ``num_send_sockets``. Ignored without retransmission.
 
     Raises:
         E2SARError: If the URI is invalid or sockets cannot be opened.
@@ -55,6 +62,9 @@ class Segmenter:
         smooth: bool = False,
         ticks_as_re_event_num: bool = False,
         lb_hdr_version: int = 2,
+        max_send_retries: int = 20,
+        retry_backoff_us: int = 200,
+        max_in_flight: int = 0,
     ):
         try:
             self._uri = e2sar_py.EjfatURI(
@@ -78,6 +88,9 @@ class Segmenter:
         sflags.smooth = smooth
         sflags.ticksAsREEventNum = ticks_as_re_event_num
         sflags.lbHdrVersion = lb_hdr_version
+        sflags.maxSendRetries = max_send_retries
+        sflags.retryBackoffUs = retry_backoff_us
+        sflags.maxInFlight = max_in_flight
 
         try:
             self._seg = e2sar_py.DataPlane.Segmenter(
@@ -91,6 +104,11 @@ class Segmenter:
             raise E2SARError(f"Failed to start Segmenter: {res.error().message}")
 
         self._closed = False
+
+    @staticmethod
+    def retransmit_enabled() -> bool:
+        """Whether limited retransmission was compiled in (``-Dretransmit=true``)."""
+        return e2sar_py.DataPlane.Segmenter.retransmitEnabled()
 
     def send(self, msg: bytes) -> None:
         """Send a message as a single event.

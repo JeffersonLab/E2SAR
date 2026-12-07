@@ -77,6 +77,18 @@ namespace e2sar
             // sync address family: false=IPv4 (default), true=IPv6
             const bool syncV6;
 
+            // limited retransmission (#203), only used when built with -Dretransmit=true:
+            // attempts per datagram the kernel rejected before the rest of the event is abandoned
+            const u_int32_t maxSendRetries;
+            // fixed sleep between attempts in microseconds
+            const u_int32_t retryBackoffUs;
+            // most events handed to the send threads at a time. While all are taken, the
+            // send thread stops taking events off eventQueue, so a stalled link fills the
+            // queue and addToSendQueue() reports it to the producer.
+            const size_t maxInFlight;
+            // events currently handed to the send threads
+            std::atomic<size_t> inFlightEvents{0};
+
             // size of CQE batch we peek
             static constexpr unsigned cqeBatchSize{100};
 
@@ -380,6 +392,17 @@ namespace e2sar
              * which is a tick, primarily good for debugging {false}
              * - lbHdrVersion - version of the LB header to be used (2 or 3 are valid) {2}
              * - syncV6 - use IPv6 sync address; false (default) always selects IPv4 sync regardless of dpV6 {false}
+             * - maxSendRetries - with retransmission compiled in (-Dretransmit=true), how many times a
+             * datagram the kernel rejected with a transient error (ENOBUFS, EAGAIN, EINTR) is sent again
+             * before the rest of its event is abandoned. Only the rejected datagram is resent, so the
+             * receiver never sees duplicates. Ignored in builds without retransmission. For now only
+             * the default sendmsg path retries, not the sendmmsg or liburing_send optimizations {20}
+             * - retryBackoffUs - with retransmission compiled in, fixed sleep between retries in
+             * microseconds {200}
+             * - maxInFlight - with retransmission compiled in, the most events handed to the send
+             * threads at a time. While all are taken (e.g. because a send thread is retrying) events
+             * stay on the send queue, it fills up and addToSendQueue() returns MemoryError, which tells
+             * the producer to slow down. 0 means numSendSockets, one event per send thread {0}
              */
             struct SegmenterFlags
             {
@@ -398,11 +421,15 @@ namespace e2sar
                 bool ticksAsREEventNum;
                 u_int8_t lbHdrVersion;
                 bool syncV6;
+                u_int32_t maxSendRetries;
+                u_int32_t retryBackoffUs;
+                size_t maxInFlight;
 
                 SegmenterFlags(): dpV6{false}, connectedSocket{true},
                     useCP{true}, warmUpMs{1000}, syncPeriodMs{1000}, syncPeriods{2}, mtu{1500},
                     eventQueueSize{2047}, numSendSockets{4},sndSocketBufSize{1024*1024*3}, rateGbps{-1.0}, smooth{false},
-                    ticksAsREEventNum{false}, lbHdrVersion{lbhdrVersion2}, syncV6{false} {}
+                    ticksAsREEventNum{false}, lbHdrVersion{lbhdrVersion2}, syncV6{false},
+                    maxSendRetries{20}, retryBackoffUs{200}, maxInFlight{0} {}
                 /**
                  * Initialize flags from an INI file
                  * @param iniFile - path to the INI file
@@ -499,6 +526,60 @@ namespace e2sar
                 EventNum_t _eventNum=0LL, u_int16_t _dataId = 0, u_int16_t entropy=0,
                 void (*callback)(boost::any) = nullptr, 
                 boost::any cbArg = nullptr) noexcept;
+
+            /**
+             * Whether limited retransmission was compiled in (meson -Dretransmit=true).
+             * Without it the maxSendRetries, retryBackoffUs and maxInFlight flags are ignored.
+             */
+            static constexpr bool retransmitEnabled() noexcept
+            {
+#ifdef RETRANSMIT_ENABLED
+                return true;
+#else
+                return false;
+#endif
+            }
+
+#ifdef E2SAR_SEND_FAULT_INJECTION
+            /**
+             * TEST ONLY (meson -Dsend_fault_injection=true): make every Nth sendmsg() attempt
+             * fail with ENOBUFS without sending anything. Applies to all Segmenters in the
+             * process. Resets the attempt and injected-fault counters.
+             * @param n - fail every Nth attempt; 0 turns injection off
+             */
+            static void setSendFaultEveryN(u_int32_t n) noexcept
+            {
+                sendFaultEveryN = 0;
+                sendFaultAttempts = 0;
+                sendFaultsInjected = 0;
+                sendFaultEveryN = n;
+            }
+
+            /**
+             * TEST ONLY: number of send failures injected since the last setSendFaultEveryN()
+             */
+            static u_int64_t getInjectedFaults() noexcept
+            {
+                return sendFaultsInjected;
+            }
+        private:
+            static inline std::atomic<u_int32_t> sendFaultEveryN{0};
+            static inline std::atomic<u_int64_t> sendFaultAttempts{0};
+            static inline std::atomic<u_int64_t> sendFaultsInjected{0};
+
+            // true if this send attempt must fail
+            static bool injectSendFault() noexcept
+            {
+                u_int32_t n = sendFaultEveryN;
+                if (n == 0)
+                    return false;
+                if ((++sendFaultAttempts % n) != 0)
+                    return false;
+                sendFaultsInjected++;
+                return true;
+            }
+        public:
+#endif
 
             /**
              * Get a ReportedStats structure of sync statistics.

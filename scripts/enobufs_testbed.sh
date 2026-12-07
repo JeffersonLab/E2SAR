@@ -23,6 +23,8 @@
 #   build/bin/e2sar_perf -s --ip 10.203.0.1 --mtu 9000 --rate -1 --bufsize 212992 -n 1000 \
 #       -u 'ejfat://token@127.0.0.1:18020/lb/1?data=10.203.0.2:10000'
 # then compare the sender's counters with 'status' (OutDatagrams, SndbufErrors).
+# RATE=200mbit keeps a slow receiver (e.g. under emulation) from dropping datagrams
+# in its own socket buffer (RcvbufErrors).
 set -euo pipefail
 
 NS=${NS:-e2sar-rx}
@@ -58,7 +60,12 @@ down() {
 status() {
     tc -s qdisc show dev "$TX_IF"
     # header and values of the sender's UDP counters
+    echo "sender:"
     grep '^Udp:' /proc/net/snmp
+    # the receiver's, inside the namespace: InDatagrams + RcvbufErrors accounts for
+    # every datagram that left the qdisc
+    echo "receiver (netns $NS):"
+    ip netns exec "$NS" grep '^Udp:' /proc/net/snmp
 }
 
 case "${1:-}" in

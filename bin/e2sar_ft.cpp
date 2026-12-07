@@ -470,6 +470,9 @@ int main(int argc, char **argv)
     size_t writeThreads, readThreads;
     int eventTimeoutMS;
     unsigned int rcvIovecSize;
+    u_int32_t maxSendRetries;
+    u_int32_t retryBackoffUs;
+    size_t maxInFlight;
 
     auto opts = od.add_options()("help,h", "show this help message");
 
@@ -503,6 +506,11 @@ int main(int argc, char **argv)
     opts("recurse", po::bool_switch()->default_value(false), "recurse into specified directories looking for files [s]");
     opts("prefix", po::value<std::string>(&filePrefix)->default_value("e2sar_out"), "prefix of the files to create [r]");
     opts("smooth", po::bool_switch()->default_value(false), "use smooth shaping in the sender (only works without optimizations and at low sub 3-5Gbps rates!) [s]");
+    opts("retries", po::value<u_int32_t>(&maxSendRetries)->default_value(20), "times a datagram rejected by the kernel (e.g. ENOBUFS) is sent again before its event is abandoned "
+        "(defaults to 20; only with -Dretransmit=true builds and without sendmmsg/liburing_send) [s]");
+    opts("retry-backoff", po::value<u_int32_t>(&retryBackoffUs)->default_value(200), "sleep between send retries in microseconds (defaults to 200; only with -Dretransmit=true builds) [s]");
+    opts("max-inflight", po::value<size_t>(&maxInFlight)->default_value(0), "most events handed to the send threads at a time, 0 means one per send socket "
+        "(defaults to 0; only with -Dretransmit=true builds) [s]");
     opts("timeout", po::value<int>(&eventTimeoutMS)->default_value(500), "event timeout on reassembly in MS [r]");
     opts("rcviovecsize", po::value<unsigned int>(&rcvIovecSize)->default_value(100), "if using recvmmsg optimization, this many packets will be received at once [r]");
 
@@ -689,6 +697,20 @@ int main(int argc, char **argv)
             sflags.rateGbps = rateGbps; // unlimited
             sflags.smooth = smooth;
             sflags.syncV6 = vm["syncv6"].as<bool>();
+            sflags.maxSendRetries = maxSendRetries;
+            sflags.retryBackoffUs = retryBackoffUs;
+            sflags.maxInFlight = maxInFlight;
+
+            // retransmission settings only matter in -Dretransmit=true builds
+            if (not Segmenter::retransmitEnabled() && 
+                (not vm["retries"].defaulted() || not vm["retry-backoff"].defaulted() || not vm["max-inflight"].defaulted()))
+                std::cout << "WARNING: this E2SAR build has no retransmission (-Dretransmit=true), "
+                    "--retries, --retry-backoff and --max-inflight are ignored" << std::endl;
+            if (Segmenter::retransmitEnabled() && 
+                (Optimizations::isSelected(Optimizations::Code::sendmmsg) || 
+                 Optimizations::isSelected(Optimizations::Code::liburing_send)))
+                std::cout << "WARNING: retransmission only covers the default sendmsg send path, "
+                    "failed sends with sendmmsg or liburing_send are counted but not retried" << std::endl;
 
             std::cout << "Control plane:                 " << (sflags.useCP ? "ON" : "OFF") << std::endl;
             std::cout << "Per frame rate smoothing:      " << (sflags.smooth ? "ON" : "OFF") << std::endl;
@@ -696,6 +718,12 @@ int main(int argc, char **argv)
             std::cout << "Sending sockets/threads:       " << sflags.numSendSockets << std::endl;
             std::cout << "Enqueue file reading threads:  " << readThreads << std::endl;
             std::cout << "Explicit NUMA memory binding:  " << (numaNode >= 0 ? "ON" : "OFF") << std::endl;
+            std::cout << "Send retransmission:           ";
+            if (Segmenter::retransmitEnabled())
+                std::cout << "ON (up to " << sflags.maxSendRetries << " retries " << sflags.retryBackoffUs << " usec apart, " <<
+                    "up to " << (sflags.maxInFlight == 0 ? sflags.numSendSockets : sflags.maxInFlight) << " events in flight)" << std::endl;
+            else
+                std::cout << "OFF (not built with -Dretransmit=true)" << std::endl;
             std::cout << "Sending average bit rate is:   ";
 
             if (sflags.rateGbps > 0.) 

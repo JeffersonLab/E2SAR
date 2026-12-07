@@ -1,0 +1,4 @@
+option('retransmit', type: 'boolean', value: false,
+       description: 'Enable limited retransmission of datagrams the kernel rejected (e.g. ENOBUFS). Covers only the default sendmsg send path for now.')
+option('send_fault_injection', type: 'boolean', value: false,
+       description: 'Test only: build the Segmenter hook that makes every Nth send fail with ENOBUFS, and the tests that use it. Never use in production builds.')

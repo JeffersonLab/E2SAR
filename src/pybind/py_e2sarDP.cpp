@@ -110,6 +110,9 @@ void init_e2sarDP_segmenter(py::module_ &m) {
         .def_readwrite("syncV6", &Segmenter::SegmenterFlags::syncV6)
         .def_readwrite("ticksAsREEventNum", &Segmenter::SegmenterFlags::ticksAsREEventNum)
         .def_readwrite("lbHdrVersion", &Segmenter::SegmenterFlags::lbHdrVersion)
+        .def_readwrite("maxSendRetries", &Segmenter::SegmenterFlags::maxSendRetries)
+        .def_readwrite("retryBackoffUs", &Segmenter::SegmenterFlags::retryBackoffUs)
+        .def_readwrite("maxInFlight", &Segmenter::SegmenterFlags::maxInFlight)
         .def("getFromINI", &Segmenter::SegmenterFlags::getFromINI);
 
     // Constructor-simple
@@ -248,6 +251,8 @@ void init_e2sarDP_segmenter(py::module_ &m) {
     seg.def("getMTU", &Segmenter::getMTU);
     seg.def("getMaxPldLen", &Segmenter::getMaxPldLen);
     seg.def("stopThreads", &Segmenter::stopThreads);
+    // whether limited retransmission was compiled in (-Dretransmit=true)
+    seg.def_static("retransmitEnabled", &Segmenter::retransmitEnabled);
 }
 
 

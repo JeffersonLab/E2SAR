@@ -38,6 +38,18 @@ namespace e2sar
 #endif
     }
 
+#ifdef RETRANSMIT_ENABLED
+    /**
+     * Transient send errors worth retrying: the kernel had no room for the datagram right
+     * now (ENOBUFS from a full device queue, EAGAIN on a full socket buffer) or the call
+     * was interrupted. Anything else (ECONNREFUSED, EHOSTUNREACH, EMSGSIZE, ...) is final.
+     */
+    static inline bool isRetryableSendErr(int e)
+    {
+        return (e == ENOBUFS) || (e == EAGAIN) || (e == EWOULDBLOCK) || (e == EINTR);
+    }
+#endif
+
     Segmenter::Segmenter(const EjfatURI &uri, u_int16_t did, u_int32_t esid, 
         const SegmenterFlags &sflags):
         Segmenter(uri, did, esid, std::vector<int>(), sflags)
@@ -57,6 +69,10 @@ namespace e2sar
         smooth{sflags.smooth},
         lbHdrVersion{sflags.lbHdrVersion},
         syncV6{sflags.syncV6},
+        maxSendRetries{sflags.maxSendRetries},
+        retryBackoffUs{sflags.retryBackoffUs},
+        // 0 means one event per send thread
+        maxInFlight{sflags.maxInFlight == 0 ? sflags.numSendSockets : sflags.maxInFlight},
         eventQueue{sflags.eventQueueSize},
 #ifdef LIBURING_AVAILABLE
         rings(sflags.numSendSockets),
@@ -434,7 +450,14 @@ namespace e2sar
 
             // try to pop off eventQueue
             EventQueueItem *item{nullptr};
+#ifdef RETRANSMIT_ENABLED
+            // hand at most maxInFlight events to the send threads; while they are all
+            // taken (e.g. retrying) events stay on eventQueue, so a stalled link
+            // fills it and addToSendQueue() tells the producer to slow down
+            while((seg.inFlightEvents < seg.maxInFlight) && seg.eventQueue.pop(item))
+#else
             while(seg.eventQueue.pop(item))
+#endif
             {
                 if (not seg.smooth && seg.rateLimit)
                 {
@@ -447,6 +470,9 @@ namespace e2sar
                 seg.roundRobinIndex = (seg.roundRobinIndex + 1) % seg.numSendSockets;
 
                 auto rri = seg.roundRobinIndex;
+#ifdef RETRANSMIT_ENABLED
+                seg.inFlightEvents++;
+#endif
 
                 // FIXME: do something with result? 
                 // it IS  taken care by lastErrno in the stats block. 
@@ -483,6 +509,10 @@ namespace e2sar
                         
                         // delete item here to properly call destructor
                         delete item;
+#ifdef RETRANSMIT_ENABLED
+                        // this send thread is done with the event
+                        seg.inFlightEvents--;
+#endif
                 });
 
                 // busy wait if needed for inter-event period 
@@ -918,8 +948,38 @@ namespace e2sar
 #endif
             {
                 // just regular sendmsg
-                err = (int) sendmsg(sendSocket, &sendhdr, flags);
-                int sendErrno = errno;
+                int sendErrno{0};
+#ifdef RETRANSMIT_ENABLED
+                u_int32_t attempt{0};
+#endif
+                while (true)
+                {
+#ifdef E2SAR_SEND_FAULT_INJECTION
+                    // test only: fail this attempt as if the device queue were full
+                    if (injectSendFault())
+                    {
+                        err = -1;
+                        errno = ENOBUFS;
+                    }
+                    else
+#endif
+                    {
+                        err = (int) sendmsg(sendSocket, &sendhdr, flags);
+                    }
+                    sendErrno = errno;
+#ifdef RETRANSMIT_ENABLED
+                    // the kernel rejected this datagram, so sending it again cannot
+                    // produce a duplicate. Datagrams it accepted are never resent.
+                    if ((err == -1) && isRetryableSendErr(sendErrno) && (attempt < seg.maxSendRetries))
+                    {
+                        attempt++;
+                        seg.sendStats.retryCnt++;
+                        boost::this_thread::sleep_for(boost::chrono::microseconds(seg.retryBackoffUs));
+                        continue;
+                    }
+#endif
+                    break;
+                }
                 // free the header here for this situation
                 free(hdr);
                 free(iov);
@@ -1124,6 +1184,13 @@ namespace e2sar
             sFlags.lbHdrVersion);
         sFlags.eventQueueSize = paramTree.get<size_t>("data-plane.eventQueueSize",
             sFlags.eventQueueSize);
+        // limited retransmission, ignored unless built with -Dretransmit=true
+        sFlags.maxSendRetries = paramTree.get<u_int32_t>("data-plane.maxSendRetries",
+            sFlags.maxSendRetries);
+        sFlags.retryBackoffUs = paramTree.get<u_int32_t>("data-plane.retryBackoffUs",
+            sFlags.retryBackoffUs);
+        sFlags.maxInFlight = paramTree.get<size_t>("data-plane.maxInFlight",
+            sFlags.maxInFlight);
 
         return sFlags;
     }
